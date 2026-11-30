@@ -1,0 +1,7 @@
+Baseline variant: drive-width tuning attempt 2
+Changed file: config/project_config.json
+Previous effective_track_width_m: 0.05646
+New effective_track_width_m: 0.05691
+Reason: midpoint of live calibration estimates 0.05646 m and 0.05737 m.
+The prior 0.05646 run artifacts were discarded; the original 0.0574 run remains preserved.
+json_validation_exit_code=0

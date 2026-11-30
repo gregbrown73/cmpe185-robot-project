@@ -133,6 +133,45 @@ def _line_is_clear(grid, start_xy: tuple[float, float], end_xy: tuple[float, flo
     return True
 
 
+def remaining_route_is_clear(
+    planning_grid,
+    current_xy: tuple[float, float],
+    route: list[tuple[float, float]],
+    route_index: int = 0,
+) -> bool:
+    """Check all remaining A* segments against a newly updated planning map.
+
+    The first segment starts at the latest trusted MCL position. This check
+    is used only to invalidate a route, never to authorize an unsafe motion.
+    """
+    previous = (float(current_xy[0]), float(current_xy[1]))
+    for point in route[max(0, route_index):]:
+        target = (float(point[0]), float(point[1]))
+        if not _line_is_clear(planning_grid, previous, target):
+            return False
+        previous = target
+    return True
+
+
+def remaining_route_length(
+    current_xy: tuple[float, float],
+    route: list[tuple[float, float]],
+    route_index: int = 0,
+) -> float:
+    """Length of the route actually left to follow, from the present pose.
+
+    This is used to compare alternative *A*-generated* routes after the map
+    clears. It has no map-specific via points or preferred corridor.
+    """
+    previous = (float(current_xy[0]), float(current_xy[1]))
+    distance = 0.0
+    for point in route[max(0, route_index):]:
+        nxt = (float(point[0]), float(point[1]))
+        distance += hypot(nxt[0] - previous[0], nxt[1] - previous[1])
+        previous = nxt
+    return distance
+
+
 def _simplify_grid_path(grid, cells: list[tuple[int, int]]) -> list[tuple[int, int]]:
     # Remove cells only when a direct shortcut is collision-free.
     if len(cells) < 3:

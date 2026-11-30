@@ -22,12 +22,18 @@ class MCLDebugLogger:
         "ess",
         "position_spread_m",
         "heading_spread_rad",
+        "dominant_position_spread_m",
+        "dominant_heading_spread_rad",
+        "dominant_particle_fraction",
         "measurement_score",
         "bad_measurement_count",
         "recovery_active",
         "recovery_ambiguous",
         "recovery_count",
         "recovery_hypothesis_count",
+        "wall_rejected_particles_step",
+        "wall_rejected_modes_step",
+        "wall_rejected_total",
         "recovery_translation_m",
         "recovery_observation_count",
         "top_hypothesis_probability",
@@ -43,18 +49,35 @@ class MCLDebugLogger:
         "third_hypothesis_y_m",
         "third_hypothesis_theta_rad",
         "just_recovered",
+        "recovery_competitor_score_margin",
+        "recovery_evidence_ready",
+        "cautious_navigation_active",
+        "cautious_navigation_reason",
+        "active_exploration_strategy",
+        "active_exploration_stop_reason",
+        "active_exploration_action_count",
+        "active_exploration_fallback_count",
+        "active_exploration_selected_turn_rad",
+        "active_exploration_predicted_gain",
+        "active_exploration_lookahead_m",
+        "recovery_global_refresh_count",
+        "recovery_global_new_modes",
+        "active_exploration_used_fallback",
     ]
 
-    def __init__(self, project_root: Path, enabled: bool = True) -> None:
+    def __init__(self, project_root: Path, enabled: bool = True, output_path: Path | None = None) -> None:
         self.enabled = enabled
         self.handle = None
         self.writer = None
         self.path = None
         if not enabled:
             return
-        directory = project_root / "runlogs"
-        directory.mkdir(exist_ok=True)
-        self.path = directory / f"mcl_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.csv"
+        if output_path is None:
+            from run_storage import create_run_directory
+            self.path = create_run_directory(project_root) / "mcl.csv"
+        else:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            self.path = output_path
         self.handle = self.path.open("w", newline="", encoding="utf-8")
         self.writer = csv.DictWriter(self.handle, fieldnames=self.FIELDNAMES)
         self.writer.writeheader()
@@ -80,6 +103,9 @@ class MCLDebugLogger:
                 "ess": diagnostics.get("ess", ""),
                 "position_spread_m": diagnostics.get("position_spread_m", ""),
                 "heading_spread_rad": diagnostics.get("heading_spread_rad", ""),
+                "dominant_position_spread_m": diagnostics.get("dominant_position_spread_m", ""),
+                "dominant_heading_spread_rad": diagnostics.get("dominant_heading_spread_rad", ""),
+                "dominant_particle_fraction": diagnostics.get("dominant_particle_fraction", ""),
                 "measurement_score": diagnostics.get("measurement_score", ""),
                 "bad_measurement_count": diagnostics.get("bad_measurement_count", ""),
                 "recovery_active": int(bool(diagnostics.get("recovery_active", False))),
@@ -88,6 +114,9 @@ class MCLDebugLogger:
                 "recovery_hypothesis_count": diagnostics.get(
                     "recovery_hypothesis_count", ""
                 ),
+                "wall_rejected_particles_step": diagnostics.get("wall_rejected_particles_step", 0),
+                "wall_rejected_modes_step": diagnostics.get("wall_rejected_modes_step", 0),
+                "wall_rejected_total": diagnostics.get("wall_rejected_total", 0),
                 "recovery_translation_m": diagnostics.get("recovery_translation_m", ""),
                 "recovery_observation_count": diagnostics.get("recovery_observation_count", ""),
                 "top_hypothesis_probability": top,
@@ -103,9 +132,34 @@ class MCLDebugLogger:
                 "third_hypothesis_y_m": "" if third_pose is None else f"{third_pose.y:.6f}",
                 "third_hypothesis_theta_rad": "" if third_pose is None else f"{third_pose.theta:.6f}",
                 "just_recovered": int(bool(diagnostics.get("just_recovered", False))),
+                "recovery_competitor_score_margin": (
+                    "" if diagnostics.get("recovery_competitor_score_margin") is None
+                    else f"{diagnostics['recovery_competitor_score_margin']:.6f}"
+                ),
+                "recovery_evidence_ready": int(bool(diagnostics.get("recovery_evidence_ready", False))),
+                "cautious_navigation_active": int(bool(diagnostics.get("cautious_navigation_active", False))),
+                "cautious_navigation_reason": diagnostics.get("cautious_navigation_reason", ""),
+                "active_exploration_strategy": diagnostics.get("active_exploration_strategy", "disabled"),
+                "active_exploration_stop_reason": diagnostics.get("active_exploration_stop_reason", ""),
+                "active_exploration_action_count": diagnostics.get("active_exploration_action_count", ""),
+                "active_exploration_fallback_count": diagnostics.get("active_exploration_fallback_count", ""),
+                "active_exploration_selected_turn_rad": diagnostics.get("active_exploration_selected_turn_rad", ""),
+                "active_exploration_predicted_gain": diagnostics.get("active_exploration_predicted_gain", ""),
+                "active_exploration_lookahead_m": diagnostics.get("active_exploration_lookahead_m", ""),
+                "recovery_global_refresh_count": diagnostics.get("recovery_global_refresh_count", 0),
+                "recovery_global_new_modes": diagnostics.get("recovery_global_new_modes", 0),
+                "active_exploration_used_fallback": (
+                    int(bool(diagnostics["active_exploration_used_fallback"]))
+                    if "active_exploration_used_fallback" in diagnostics else ""
+                ),
             }
         )
 
     def flush(self) -> None:
         if self.handle is not None:
             self.handle.flush()
+
+    def close(self) -> None:
+        """Flush and release the debug CSV after a Webots session ends."""
+        if self.handle is not None and not self.handle.closed:
+            self.handle.close()

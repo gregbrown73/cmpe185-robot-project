@@ -112,6 +112,11 @@ def main() -> None:
     require(any(value >= 100 for row in grid.cells for value in row), "Map has no occupied cells")
     require(any(value == 0 for row in grid.cells for value in row), "Map has no free cells")
     require(grid.cells == build_grid(), "Occupancy CSV does not match the declared world wall geometry")
+    fine_grid = OccupancyGrid.from_files(PROJECT_ROOT / "maps" / "building_map_fine.yaml")
+    require((fine_grid.width, fine_grid.height) == (160, 120),
+            "Expected 160 x 120 5-cm planning grid")
+    require(fine_grid.cells == build_grid(0.05),
+            "Fine planning map must match the same physical wall/crate geometry")
 
     waypoints = json.loads((PROJECT_ROOT / "maps" / "waypoints.json").read_text(encoding="utf-8"))
     named_points = [(waypoints["home"]["name"], waypoints["home"]["position"])]

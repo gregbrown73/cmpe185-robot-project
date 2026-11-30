@@ -1,0 +1,88 @@
+{
+  "configuration": {
+    "controller": {
+      "avoidance_distance_m": 0.15,
+      "display_update_steps": 4,
+      "emergency_clear_steps": 4,
+      "emergency_minimum_turn_steps": 20,
+      "emergency_release_distance_m": 0.18,
+      "emergency_stop_distance_m": 0.1,
+      "emergency_turn_speed_rad_s": 0.75,
+      "escape_forward_speed_m_s": 0.045,
+      "escape_forward_steps": 18,
+      "heading_gain": 1.45,
+      "localization_recovery_forward_speed_m_s": 0.045,
+      "localization_recovery_max_cycles": 12,
+      "localization_recovery_translation_bursts": 2,
+      "localization_recovery_translation_steps": 120,
+      "localization_recovery_turn_speed_rad_s": 0.35,
+      "maximum_angular_speed_rad_s": 0.55,
+      "maximum_recoveries_per_waypoint": 2,
+      "minimum_drive_speed_m_s": 0.025,
+      "planner_retry_steps": 30,
+      "planning_mode": "astar_mcl",
+      "planning_waypoint_spacing_m": 0.15,
+      "recovery_sensing_steps": 90,
+      "rotate_enter_heading_error_rad": 0.24,
+      "rotate_exit_heading_error_rad": 0.055,
+      "telemetry_period_steps": 1,
+      "waypoint_slowdown_distance_m": 0.2,
+      "waypoint_tolerance_m": 0.075
+    },
+    "coordinate_frame": {
+      "description": "Webots ENU and project frame share the x-y floor plane; z is up; theta is counterclockwise about +z; robot and LiDAR use FLU (+x forward, +y left, +z up)",
+      "initial_pose": [
+        -3.2,
+        -2.2,
+        0.0
+      ]
+    },
+    "evaluation": {
+      "collision_debounce_s": 0.5,
+      "floor_contact_height_tolerance_m": 0.005,
+      "log_every_steps": 2,
+      "position_goal_tolerance_m": 0.2,
+      "receiver_channel": 7
+    },
+    "localization": {
+      "debug_log_enabled": true,
+      "ess_resample_fraction": 0.5,
+      "initial_heading_std_rad": 0.5,
+      "initial_position_std_m": 0.45,
+      "initialization_mode": "nominal",
+      "lidar_max_range_m": 4.0,
+      "lidar_min_range_m": 0.05,
+      "lost_measurement_threshold": 0.45,
+      "lost_measurement_updates": 3,
+      "maximum_lidar_beams": 60,
+      "measurement_outlier_weight": 0.05,
+      "measurement_sigma_m": 0.12,
+      "mode": "mcl",
+      "motion_distance_noise_fraction": 0.05,
+      "motion_heading_noise_fraction": 0.05,
+      "particle_count_recommendation": 300,
+      "recovery_measurement_threshold": 0.7,
+      "recovery_reinjection_fraction": 0.25
+    },
+    "map": {
+      "grid_file": "maps/building_map.csv",
+      "metadata_file": "maps/building_map.yaml",
+      "waypoints_file": "maps/waypoints.json"
+    },
+    "robot": {
+      "body_radius_m": 0.037,
+      "cruise_speed_m_s": 0.09,
+      "effective_track_width_m": 0.05691,
+      "geometric_axle_length_m": 0.052,
+      "max_wheel_speed_rad_s": 6.28,
+      "model": "GCtronic e-puck2 in Webots R2025a",
+      "motor_acceleration_rad_s2": 3.0,
+      "wheel_radius_m": 0.02
+    }
+  },
+  "experiment_method": "astar_mcl",
+  "log_file": "C:\\Users\\natch\\Desktop\\School\\cmpe185-robot-project\\results\\student_run_20261122_233537.csv",
+  "random_seed": null,
+  "scenario_name": "default",
+  "trial_number": 1
+}

@@ -1,6 +1,7 @@
 #VRML_SIM R2025a utf8
 
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/gctronic/e-puck/protos/E-puck.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/factory/containers/protos/WoodenBox.proto"
 
 WorldInfo {
   info [
@@ -161,6 +162,25 @@ Solid {
   locked TRUE
 }
 
+# Static, LiDAR-visible cargo: these are occupied in maps/building_map.csv.
+# Unlike the movable red blocker, these do NOT belong to the temporary-obstacle layer.
+DEF STATIC_WOODEN_CRATE WoodenBox {
+  translation -1.65 2.375 0.15
+  rotation 0 0 1 0.000000000000
+  name "northwest upper-wall wooden cargo crate"
+  size 0.30 0.22 0.30
+  mass 0
+  locked TRUE
+}
+DEF STATIC_EAST_WOODEN_CRATE WoodenBox {
+  translation 3.225 0.25 0.15
+  rotation 0 0 1 1.570796326795
+  name "east corridor wooden cargo crate"
+  size 0.30 0.22 0.30
+  mass 0
+  locked TRUE
+}
+
 # Floor markers. These have no bounding objects.
 Transform {
   translation -3.2 -2.2 0.006
@@ -225,11 +245,6 @@ DEF STUDENT_ROBOT E-puck {
         }
         Display {
           name "student display"
-          width 512
-          height 512
-        }
-        Display {
-          name "mcl display"
           width 512
           height 512
         }

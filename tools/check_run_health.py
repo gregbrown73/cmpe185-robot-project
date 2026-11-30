@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Task 3 health-check tool.
-# Run with: python tools/check_run_health.py results/student_run_YYYYMMDD_HHMMSS.csv --profile student --require-complete
+# Run with: python tools/check_run_health.py results/run_.../student.csv --profile student --require-complete
 """Fail-fast health check for a Webots baseline CSV log.
 
 The check looks for continued progress, not only initial motion.  This catches

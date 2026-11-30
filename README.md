@@ -7,42 +7,134 @@
 - No third-party package is needed to run the controllers
 - Matplotlib is optional and used only by the offline plotting tools
 
+## Integrated controller milestone (Tasks 5, 6, 7 and 8)
+
+This checkout integrates the **T5 MCL runtime/recovery**, **T6 dynamic A* route
+manager**, **T7 LiDAR obstacle avoidance**, and **T8 full controller wiring
+and selectable experiment modes**. T1-T3 code and historical baselines remain
+part of the repository. **This is an implementation milestone, not a claim
+that every kidnapped-robot trial succeeds:** a wrong alias can occasionally
+become overconfident after teleportation. See
+`docs/T5_T8_PREPUSH_STATUS.md` before final submission.
+
+## Default integrated controller (T1-T3/T5 + T6/T7/T8)
+
+`experiment.method` in `config/project_config.json` selects the experiment:
+
+- `full_student_method` (default): MCL + dynamic A* route manager + local obstacle avoidance.
+- `mcl_only`: MCL + supplied baseline waypoints + starter safety.
+- `odometry_baseline`: wheel odometry + supplied baseline waypoints + starter safety.
+
+A* uses **0.20 m inflation for permanent walls/crates** and independently
+configurable **0.08 m for LiDAR-confirmed temporary obstacles**. An optional
+**0.10 m static-clearance narrow-passage candidate** is evaluated when normal
+A* is blocked or substantially longer, with a reduced drive speed and a
+physical-footprint path check. The normal static-wall clearance is still
+0.20 m. Live-LiDAR emergency stopping remains in force; genuinely closed
+passages still produce `waiting_for_path`. MCL uses the 10 cm map while A*
+uses the more precise 5 cm planning map. See
+`docs/T5_T7_FINE_PLANNING_MAP.md` and
+`docs/T5_T6_T7_HOME_LEG_TARGETED_TEST.md` for the detailed design.
+
+## Asymmetrical static cargo boxes (T5 experiment)
+
+This world includes two **stationary, LiDAR-visible cargo props**: a wooden
+crate below the upper wall of the northwest room and a rotated wooden crate in
+the east-side corridor. They use Webots factory-container PROTO models and are
+occupied in `maps/building_map.csv`; the **red movable blocker remains dynamic**
+and is intentionally excluded from that static map. Mission goals, A*, and
+0.20 m inflation are unchanged. Their geometry is described in
+`maps/static_cargo_obstacles.json`; regenerate the occupancy grid with
+`python tools/generate_map.py` if you edit their locations.
+
+See `docs/T5_ASYMMETRIC_CARGO_BOXES.md` for locations, tests and how to compare
+kidnapped-recovery results. The historical symmetric-environment baseline
+files are preserved; new LiDAR readings can legitimately differ after adding
+the boxes.
+
 ## First run
 
 1. Extract the complete ZIP; 
-2. From the project root, run the three offline checks:
+2. From the project root, run the complete offline release check:
 
    ```bash
-   python3 tools/validate_project.py
-   python3 -m unittest discover -s tests -v
-   python3 tools/simulate_baseline.py
+   python3 tools/run_checks.py --full --baseline
    ```
+
+   During day-to-day iteration, `python3 tools/run_checks.py` runs a faster
+   focused selection (39 checks in this release) plus static validation.
+   The full suite contains 199 tests; redundant and obsolete cases were
+   removed without deleting the unique T5/T6/T7 safety scenarios.
 
 3. Open `worlds/cmpe185_indoor_delivery.wbt` in Webots R2025a. On first load,
    allow Webots network access so it can download the version-pinned official
-   e-puck PROTO and its assets.
-4. Reset the simulation, leave the blocker at position 1, and run without
-   pressing `1`, `2`, `3`, `K`, or `N`.
+   e-puck and cargo-box PROTOs and their assets.
+4. Reset the simulation, leave the blocker at position 1, and run the default
+   full student method without pressing `1`, `2`, `3`, `K`, or `N`.
 5. The robot should follow HOME → A → B → C → HOME and stop. The evaluation
-   Supervisor writes a CSV under `results/`.
+   Supervisor writes `evaluation.csv` under `results/run_<timestamp>_p<PID>/`,
+   together with `student.csv`, `student.manifest.json`, and `mcl.csv`.
 6. Check the completed run:
 
    ```bash
-   python3 tools/check_run_health.py results/run_YYYYMMDD_HHMMSS.csv --require-complete
-   python3 tools/analyze_run.py results/run_YYYYMMDD_HHMMSS.csv
+   python3 tools/check_t5_recovery.py
+   python3 tools/analyze_run.py
    ```
 
-The deterministic controller-in-loop reference completes 23/23 waypoints in
-531.9 s, travels 33.37 m, reaches all four ordered ground-truth goals, returns
+The deterministic controller-in-loop baseline completes 23/23 waypoints in
+about 484.35 s, travels 33.46 m, reaches all four ordered goals, returns
 within 0.074 m of HOME, and keeps at least 0.084 m body clearance. A Webots run
 may differ slightly because of contact dynamics, but it must complete the same
 route without a collision or permanent emergency turn. See
 `docs/baseline_validation.md` and `reference/expected_baseline_route.png`.
 
-The starter controller uses encoder odometry and the provided waypoints. It
-does not use GPS, Supervisor pose, or the evaluation log. Its initial pose is
-configured only to make the starter demonstration reproducible; teams replace
-this assumption for uncertain-start and kidnapped-robot tests.
+The odometry baseline uses wheel encoders and supplied waypoints; the default
+full student method uses MCL and dynamically generated A* routes. Neither
+method uses GPS, Supervisor pose, or the evaluation log for control.
+
+## Task 5: optional active kidnapped-robot exploration
+
+The default `mcl` controller now attempts short information-seeking movements
+while MCL has multiple hypotheses after a kidnapping. It predicts LiDAR
+returns after candidate relative turns, rejects static-map-unsafe movements,
+checks live LiDAR clearance and uses wheel-encoder feedback to stop each
+segment. If the map cannot distinguish the hypotheses, it temporarily falls
+back to the original bounded recovery pattern. It does not immediately choose the strongest uncertain pose and navigate
+normally. Once one compact hypothesis has remained overwhelmingly dominant
+across multiple translated views, optional **CAUTIOUS** routing can start at
+<= 0.035 m/s with continued MCL updates. It is not `TRACKING`: a loss of
+support suspends routing, and a goal is not counted while the pose is only
+provisional. Disable using `localization_cautious_navigation_enabled: false`.
+
+Run `python3 tools/demo_active_exploration.py` to smoke-test the selector
+without Webots. After a single-`K` Webots trial, inspect the new active
+exploration fields with `python3 tools/check_t5_recovery.py`. Set
+`localization_active_exploration_enabled` to `false` in
+`config/project_config.json` for a comparison with the original motion.
+
+When no safe informative action is found, the console reports a fallback.
+When the bounded exploration budget is exhausted, the console reports the
+reason and the robot stops unless strict provisional navigation evidence is
+subsequently established. **Webots keeps running**, and MCL continues
+checking its belief. The MCL log has separate fields
+for movement-exhaustion status and the continuing filter search.
+
+The Task 5 MCL wall-footprint filter now rejects particles or recovery
+hypotheses whose physical body intersects a mapped wall, including motion
+through walls. The consolidated student display shows the red navigation pose,
+small orange MCL particles, and plausible alternatives. For finer diagnostics,
+`mcl.csv` still records wall rejection counts and recovery evidence. See
+`docs/T5_WALL_FOOTPRINT_FILTER.md` for verification steps and limitations.
+
+Historical baseline files and old logs live under `results/archive/` with
+unchanged file contents; new session results live under `results/run_.../`.
+The MCL random seed defaults to 185 and is recorded in `student.manifest.json`;
+set `experiment.random_seed` to reproduce or vary MCL trials.
+See `docs/T3_T5_STATUS.md` for the latest trial review.
+
+**Limit:** successful kidnapped recovery requires an actual Webots test;
+perfectly symmetric locations may remain indistinguishable. See
+`docs/T5_ACTIVE_EXPLORATION.md` for test steps and thresholds.
 
 ## Correct drive model
 
@@ -78,8 +170,8 @@ negate these components.
 ## Package contents
 
 - `worlds/`: corrected Webots world
-- `controllers/project_starter/`: sensing, odometry, visualization, conservative
-  waypoint baseline, recovery state machine, and student implementation hooks
+- `controllers/project_starter/`: sensing, odometry, MCL and active recovery,
+  T6 route manager, T7 temporary obstacles, navigation, and visualizations
 - `controllers/evaluation_supervisor/`: public ground-truth logger
 - `maps/`: occupancy grid, metadata, mission goals, and nominal waypoints
 - `config/`: robot, controller, and evaluation parameters
@@ -102,8 +194,59 @@ With the Webots 3D window focused:
 - `N`: begin a new CSV log
 - `H`: print the controls
 
-The supplied starter is expected to complete only the untouched nominal setup
-(blocker position 1). Positions 2 and 3 and `K` are deliberate student tests.
+The supplied starter originally expected only the untouched nominal setup
+(blocker position 1). The integrated student controller additionally supports
+replanning around temporary blockers and bounded kidnapped recovery, but
+these are experimental and must be evaluated across repeated Webots trials.
 
 
 # cmpe185-robot-project
+
+
+### Automated Task 6/7 Webots trials and map-independent Task 5 enhancements
+
+For an automated movable-obstacle trial only (in Windows CMD):
+
+```cmd
+py tools\run_task67_scenarios.py --scenario obstacle --bundle-results --rendering --webots "C:\Users\natch\AppData\Local\Programs\Webots\msys64\mingw64\bin\webots.exe"
+```
+
+This produces a shareable `results/task67_bundles/<timestamp>.zip`. The T5
+recovery now has short-horizon scan lookahead and bounded rescanning of
+alternative global poses, without hardcoded map destinations. For rationale,
+limits, CLI options, and interpretation, see
+`docs/T5_T67_AUTOMATED_WEBOTS_AND_RECOVERY.md`.
+
+### Single display and clearance recovery (latest)
+
+The Webots world now uses **one** student display. It combines the remaining
+A* path, cyan LiDAR endpoints, the red MCL navigation estimate and heading
+arrow, and tiny orange MCL particle/hypothesis markers. There is no separate
+MCL window or purple odometry marker. The text identifies `TRACKING`,
+`LOCALIZING`, and provisional `CAUTIOUS` routing. A compact orange cloud is
+normal: particle filtering retains a *distribution* even when converged.
+
+When a trusted robot pose enters the 0.20 m *planning padding* of a static
+wall, but its true footprint still has at least 0.075 m map clearance, T7
+can open a **very short, local escape corridor** to the nearest fully-clear
+planning cell. It never removes actual wall or dynamic-obstacle footprints.
+Once out of that padding the full 0.20 m static-wall planning margin applies.
+The physical LiDAR emergency-stop safety layer remains active. This was added
+after a real obstacle trial returned `INVALID_START` repeatedly after a
+blocker was released. The path postprocessor now retains the safety-checked
+turning points rather than creating unsafe shortcuts.
+
+Use `--scenario obstacle` to skip the unobstructed mission test; it is also
+the default scenario for the T6/T7 runner.
+
+### Latest T5/T7 map and planning refinement
+
+MCL keeps the original 10-cm map, while A* and the single display use a
+5-cm static grid for accurate crate footprints and narrow red-blocker detours.
+See [`docs/T5_T7_FINE_PLANNING_MAP.md`](docs/T5_T7_FINE_PLANNING_MAP.md).
+
+### Focused Goal C to HOME validation
+
+For a quick T6/T7 regression with the movable blocker in the middle and no
+long preceding deliveries, see [docs/T5_T6_T7_HOME_LEG_TARGETED_TEST.md](docs/T5_T6_T7_HOME_LEG_TARGETED_TEST.md).
+The normal world still runs the full A -> B -> C -> HOME sequence.

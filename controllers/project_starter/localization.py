@@ -58,8 +58,15 @@ class StudentLocalizer:
     LOST_HEADING_QUALITY_SCALE_RAD = 0.80
 
     RECOVERY_EVIDENCE_TRANSLATION_M = 0.035
+    # Keep the existing nominal/uncertain-start acceptance behavior. After a
+    # *kidnapping*, however, one early cluster can win on a small corridor
+    # alias despite a high LiDAR score. Do not irrevocably collapse modes until
+    # the robot has gathered observations across a meaningful translation.
+    # Cautious low-speed A* remains available before confirmed TRACKING.
     RECOVERY_RESOLVE_TRANSLATION_M = 0.18
     RECOVERY_RESOLVE_OBSERVATIONS = 3
+    KIDNAPPED_RESOLVE_TRANSLATION_M = 0.65
+    KIDNAPPED_RESOLVE_OBSERVATIONS = 15
     RECOVERY_RESOLVE_TOP_PROBABILITY = 0.80
     RECOVERY_RESOLVE_MAX_SECOND_PROBABILITY = 0.20
     RECOVERY_RESOLVE_MIN_MEAN_SCORE_MARGIN = 0.05
@@ -73,6 +80,13 @@ class StudentLocalizer:
     SCAN_MATCH_HEADING_COUNT = 16
     SCAN_MATCH_REFINE_COUNT = 64
     SCAN_MATCH_MAX_CANDIDATES = 12
+    # A kidnapped belief may incorrectly lose the true map mode. Revisit the
+    # entire map a bounded number of times after enough *new* translated views.
+    # Never treat the resulting candidate as uniquely localized by itself.
+    RECOVERY_REFRESH_MIN_TRANSLATION_M = 0.80
+    RECOVERY_REFRESH_MIN_OBSERVATIONS = 18
+    RECOVERY_REFRESH_MAX_EVENTS = 2
+    RECOVERY_REFRESH_MAX_NEW_MODES = 4
 
     def __init__(
         self,
@@ -81,6 +95,7 @@ class StudentLocalizer:
         initial_position_std_m: float = 0.45,
         initial_heading_std_rad: float = 0.50,
         inflation_radius_m: float | None = None,
+        robot_radius_m: float = 0.037,
         motion_distance_noise_fraction: float = 0.05,
         motion_heading_noise_fraction: float = 0.05,
         ess_resample_fraction: float = 0.50,
@@ -93,6 +108,8 @@ class StudentLocalizer:
         measurement_outlier_weight: float = 0.05,
         lidar_min_range_m: float = 0.05,
         lidar_max_range_m: float = 4.0,
+        random_seed: int = 185,
+        recovery_global_refresh_enabled: bool = True,
     ) -> None:
         if particle_count <= 0:
             raise ValueError("particle_count must be positive")
@@ -100,6 +117,8 @@ class StudentLocalizer:
             raise ValueError("initialization standard deviations must be non-negative")
         if inflation_radius_m is not None and inflation_radius_m < 0.0:
             raise ValueError("inflation_radius_m must be non-negative")
+        if robot_radius_m <= 0.0:
+            raise ValueError("robot_radius_m must be positive")
         if motion_distance_noise_fraction < 0.0 or motion_heading_noise_fraction < 0.0:
             raise ValueError("motion noise fractions must be non-negative")
         if not 0.0 < ess_resample_fraction <= 1.0:
@@ -126,6 +145,14 @@ class StudentLocalizer:
         self.initial_position_std_m = initial_position_std_m
         self.initial_heading_std_rad = initial_heading_std_rad
         self.inflation_radius_m = inflation_radius_m
+        self.robot_radius_m = float(robot_radius_m)
+        self.recovery_global_refresh_enabled = bool(recovery_global_refresh_enabled)
+        self._raw_grid = None
+        self._wall_rejected_total = 0
+        self._wall_rejected_particles_step = 0
+        self._wall_rejected_modes_step = 0
+        self._wall_rejected_recent = []
+        self._update_index = 0
         self.motion_distance_noise_fraction = motion_distance_noise_fraction
         self.motion_heading_noise_fraction = motion_heading_noise_fraction
         self.ess_resample_fraction = ess_resample_fraction
@@ -139,7 +166,7 @@ class StudentLocalizer:
         self.lidar_min_range_m = lidar_min_range_m
         self.lidar_max_range_m = lidar_max_range_m
 
-        self.random = Random(185)
+        self.random = Random(random_seed)
         self.particles: list[Particle] = []
         self._distance_field_grid = None
         self._distance_field: list[list[float]] | None = None
@@ -169,6 +196,10 @@ class StudentLocalizer:
         self._recovery_translation_m = 0.0
         self._recovery_translation_since_evidence_m = 0.0
         self._recovery_observation_count = 0
+        self._recovery_refresh_count = 0
+        self._recovery_refresh_new_modes = 0
+        self._recovery_last_refresh_translation_m = 0.0
+        self._recovery_last_refresh_observations = 0
         self._good_tracking_updates = 0
         self._low_confidence_updates = 0
 
@@ -193,6 +224,9 @@ class StudentLocalizer:
             for row in range(free_grid.height)
             for col in range(free_grid.width)
             if not free_grid.occupied(row, col)
+            and occupancy_grid.footprint_clear(
+                *free_grid.cell_to_world(row, col), self.robot_radius_m
+            )
         ]
         if not free_cells:
             raise ValueError("occupancy grid has no valid free cells")
@@ -210,7 +244,8 @@ class StudentLocalizer:
             theta = wrap_angle(
                 self.random.gauss(self.initial_pose[2], self.initial_heading_std_rad)
             )
-            if not free_grid.world_occupied(x, y):
+            if (not free_grid.world_occupied(x, y)
+                    and self._raw_grid.footprint_clear(x, y, self.robot_radius_m)):
                 return Particle(x, y, theta, 0.0)
         return self._random_free_pose(free_grid, free_cells)
 
@@ -220,6 +255,12 @@ class StudentLocalizer:
                 "initialization_mode must be 'nominal' or 'global_free_space'"
             )
 
+        self._raw_grid = occupancy_grid
+        self._wall_rejected_total = 0
+        self._wall_rejected_particles_step = 0
+        self._wall_rejected_modes_step = 0
+        self._wall_rejected_recent = []
+        self._update_index = 0
         free_grid, free_cells = self._free_space_grid(occupancy_grid)
         if initialization_mode == "nominal":
             samples = [
@@ -320,7 +361,9 @@ class StudentLocalizer:
         ) * gaussian
 
     def _particle_measurement(self, particle, scan_points_robot, occupancy_grid):
-        if not scan_points_robot or occupancy_grid.world_occupied(particle.x, particle.y):
+        if not scan_points_robot or not occupancy_grid.footprint_clear(
+            particle.x, particle.y, self.robot_radius_m
+        ):
             floor = self.measurement_outlier_weight
             return floor, len(scan_points_robot) * log(floor)
 
@@ -430,6 +473,50 @@ class StudentLocalizer:
             particle.weight,
         )
 
+    def _record_rejected_position(self, x: float, y: float) -> None:
+        """Display attempted invalid poses briefly without keeping them as belief."""
+        self._wall_rejected_recent.append((x, y, self._update_index + 8))
+        self._wall_rejected_recent = self._wall_rejected_recent[-20:]
+
+    def _propagate_valid_particles(self, delta_motion, occupancy_grid) -> int:
+        """Reject wall-crossing particle motion without creating invalid poses.
+
+        Rejected trajectories remain at their last valid position with zero
+        posterior weight, allowing valid particles to dominate. When *all*
+        hypotheses are blocked, the caller must restart global localization
+        rather than normalizing the zero weights into false TRACKING.
+        """
+        free_grid = free_cells = None
+        accepted = []
+        valid_count = 0
+        for particle in self.particles:
+            if not occupancy_grid.footprint_clear(
+                particle.x, particle.y, self.robot_radius_m
+            ):
+                if free_cells is None:
+                    free_grid, free_cells = self._free_space_grid(occupancy_grid)
+                replacement = self._random_free_pose(free_grid, free_cells)
+                accepted.append(Particle(replacement.x, replacement.y,
+                                         replacement.theta, 0.0))
+                self._wall_rejected_particles_step += 1
+                self._record_rejected_position(particle.x, particle.y)
+                continue
+
+            proposal = self._propagate_particle(particle, delta_motion)
+            if occupancy_grid.footprint_path_clear(
+                particle.x, particle.y, proposal.x, proposal.y, self.robot_radius_m
+            ):
+                accepted.append(proposal)
+                valid_count += 1
+            else:
+                accepted.append(Particle(particle.x, particle.y,
+                                         particle.theta, 0.0))
+                self._wall_rejected_particles_step += 1
+                self._record_rejected_position(proposal.x, proposal.y)
+        self.particles = accepted
+        self._wall_rejected_total += self._wall_rejected_particles_step
+        return valid_count
+
     # ------------------------------------------------------------------
     # Kidnapped-robot recovery
     # ------------------------------------------------------------------
@@ -492,7 +579,9 @@ class StudentLocalizer:
                             wrap_angle(source.theta + dtheta),
                             0.0,
                         )
-                        if free_grid.world_occupied(particle.x, particle.y):
+                        if (free_grid.world_occupied(particle.x, particle.y)
+                                or not occupancy_grid.footprint_clear(
+                                    particle.x, particle.y, self.robot_radius_m)):
                             continue
                         score = self._particle_measurement_score(
                             particle, scan_points_robot, occupancy_grid
@@ -522,9 +611,16 @@ class StudentLocalizer:
                 wrap_angle(candidate.theta + self.random.gauss(0.0, 0.12)),
                 0.0,
             )
-            if not free_grid.world_occupied(particle.x, particle.y):
+            if (not free_grid.world_occupied(particle.x, particle.y)
+                    and self._raw_grid.footprint_clear(
+                        particle.x, particle.y, self.robot_radius_m)):
                 return particle
-        return Particle(candidate.x, candidate.y, candidate.theta, 0.0)
+        # The mode must already be a valid collision-free pose. Do not
+        # manufacture a particle inside a wall if jitter sampling fails.
+        if self._raw_grid.footprint_clear(candidate.x, candidate.y, self.robot_radius_m):
+            return Particle(candidate.x, candidate.y, candidate.theta, 0.0)
+        free_grid, free_cells = self._free_space_grid(self._raw_grid)
+        return self._random_free_pose(free_grid, free_cells)
 
     @staticmethod
     def _allocate_counts(probabilities: list[float], total: int) -> list[int]:
@@ -556,6 +652,7 @@ class StudentLocalizer:
         directly from the hypothesis probabilities so weak modes visibly shrink
         instead of being kept alive artificially.
         """
+        self._raw_grid = occupancy_grid
         free_grid, free_cells = self._free_space_grid(occupancy_grid)
         probabilities = self._recovery_probabilities()
 
@@ -608,6 +705,7 @@ class StudentLocalizer:
         kidnapped mismatch is LOST until one or more scan-consistent modes are
         established.
         """
+        self._raw_grid = occupancy_grid
         free_grid, free_cells = self._free_space_grid(occupancy_grid)
         candidates = self._scan_match_candidates(
             occupancy_grid, free_grid, free_cells, selected_scan
@@ -643,6 +741,10 @@ class StudentLocalizer:
         self._recovery_translation_m = 0.0
         self._recovery_translation_since_evidence_m = 0.0
         self._recovery_observation_count = 0
+        self._recovery_refresh_count = 0
+        self._recovery_refresh_new_modes = 0
+        self._recovery_last_refresh_translation_m = 0.0
+        self._recovery_last_refresh_observations = 0
         self._reset_tracking_counters()
         self._state = "LOST" if started_from_loss else "LOCALIZING"
         self._refresh_diagnostics(advance_state=False)
@@ -744,17 +846,36 @@ class StudentLocalizer:
         top_probability = probabilities[0]
         second_probability = probabilities[1] if len(probabilities) > 1 else 0.0
         top_mean_score = ranked[0].mean_measurement_score()
-        second_mean_score = (
-            ranked[1].mean_measurement_score() if len(ranked) > 1 else 0.0
+        # Important: hypotheses are ordered by posterior mass, NOT by scan
+        # agreement.  A plausible alias can have tiny posterior mass after
+        # many mildly biased scans and still fit the LiDAR as well as the
+        # winner.  Comparing only the runner-up probability can therefore
+        # incorrectly declare TRACKING in an observationally symmetric map.
+        best_competing_score = max(
+            (mode.mean_measurement_score() for mode in ranked[1:]),
+            default=0.0,
         )
-        score_margin = top_mean_score - second_mean_score
+        score_margin = top_mean_score - best_competing_score
         score_separates_modes = (
             len(ranked) == 1
             or score_margin >= self.RECOVERY_RESOLVE_MIN_MEAN_SCORE_MARGIN
         )
+        # The gate is intentionally stricter only for loss-triggered recovery.
+        # The false-TRACKING regression entered this block after 0.215 m and
+        # 6 views, then threw away a correct, geographically distant mode.
+        min_translation = (
+            self.KIDNAPPED_RESOLVE_TRANSLATION_M
+            if self._recovery_started_from_loss
+            else self.RECOVERY_RESOLVE_TRANSLATION_M
+        )
+        min_views = (
+            self.KIDNAPPED_RESOLVE_OBSERVATIONS
+            if self._recovery_started_from_loss
+            else self.RECOVERY_RESOLVE_OBSERVATIONS
+        )
         resolved = (
-            self._recovery_translation_m >= self.RECOVERY_RESOLVE_TRANSLATION_M
-            and self._recovery_observation_count >= self.RECOVERY_RESOLVE_OBSERVATIONS
+            self._recovery_translation_m >= min_translation
+            and self._recovery_observation_count >= min_views
             and top_mean_score >= self.recovery_measurement_threshold
             and top_probability >= self.RECOVERY_RESOLVE_TOP_PROBABILITY
             and second_probability <= self.RECOVERY_RESOLVE_MAX_SECOND_PROBABILITY
@@ -770,7 +891,7 @@ class StudentLocalizer:
         )
         score_tied = (
             len(ranked) > 1
-            and second_mean_score
+            and best_competing_score
             >= top_mean_score - self.RECOVERY_RESOLVE_MIN_MEAN_SCORE_MARGIN
         )
         probability_multimodal = (
@@ -788,10 +909,75 @@ class StudentLocalizer:
             and top_mean_score >= self.recovery_measurement_threshold
             and (probability_multimodal or score_tied)
         )
-        if multimodal:
-            self._recovery_ambiguous = True
+        # A former ambiguity must not remain latched if later scans reveal
+        # poor map agreement; that is an unresolved/lost belief, not a safe
+        # multi-modal localization.  Re-evaluate on each independent view.
+        self._recovery_ambiguous = bool(multimodal)
+        return "ambiguous" if multimodal else "searching"
 
-        return "ambiguous" if self._recovery_ambiguous else "searching"
+    def _maybe_refresh_global_modes(self, selected_scan, occupancy_grid) -> int:
+        """Conservatively reintroduce scan-consistent globally searched modes.
+
+        The original global scan match runs on the first LOST observation.
+        Re-running it at most twice prevents irreversible exclusion of a real
+        pose during long multi-modal exploration. Existing modes and their
+        accumulated evidence are kept. New modes start at low posterior weight
+        and must survive *future* translated LiDAR views. No ground truth,
+        map-specific destination, or confidence-threshold shortcut is used.
+        """
+        if (not self.recovery_global_refresh_enabled
+                or self._recovery_refresh_count >= self.RECOVERY_REFRESH_MAX_EVENTS
+                or not self._recovery_hypotheses
+                or len(self._recovery_hypotheses) >= self.SCAN_MATCH_MAX_CANDIDATES
+                or self._recovery_translation_m - self._recovery_last_refresh_translation_m
+                    < self.RECOVERY_REFRESH_MIN_TRANSLATION_M
+                or self._recovery_observation_count - self._recovery_last_refresh_observations
+                    < self.RECOVERY_REFRESH_MIN_OBSERVATIONS):
+            return 0
+        self._recovery_refresh_count += 1
+        self._recovery_last_refresh_translation_m = self._recovery_translation_m
+        self._recovery_last_refresh_observations = self._recovery_observation_count
+        free_grid, free_cells = self._free_space_grid(occupancy_grid)
+        candidates = self._scan_match_candidates(
+            occupancy_grid, free_grid, free_cells, selected_scan
+        )
+        if not candidates:
+            return 0
+        best_score = candidates[0][0]
+        best_existing_log_weight = max(
+            mode.log_weight for mode in self._recovery_hypotheses
+        )
+        added = 0
+        for score, candidate in candidates:
+            if (added >= self.RECOVERY_REFRESH_MAX_NEW_MODES
+                    or len(self._recovery_hypotheses) >= self.SCAN_MATCH_MAX_CANDIDATES):
+                break
+            if score < max(self.recovery_measurement_threshold, best_score - 0.04):
+                continue
+            if not occupancy_grid.footprint_clear(
+                candidate.x, candidate.y, self.robot_radius_m
+            ):
+                continue
+            if any(
+                hypot(candidate.x - mode.pose.x, candidate.y - mode.pose.y) < 0.40
+                and abs(wrap_angle(candidate.theta - mode.pose.theta)) < 0.40
+                for mode in self._recovery_hypotheses
+            ):
+                continue
+            self._recovery_hypotheses.append(RecoveryHypothesis(
+                Pose2D(candidate.x, candidate.y, candidate.theta),
+                best_existing_log_weight - 3.0,
+                score,
+                score_sum=score,
+                score_count=1,
+            ))
+            added += 1
+        self._recovery_refresh_new_modes += added
+        if added:
+            self._recovery_hypotheses.sort(
+                key=lambda mode: mode.log_weight, reverse=True
+            )
+        return added
 
     def _update_recovery_hypotheses(
         self, delta_motion, selected_scan, occupancy_grid
@@ -800,10 +986,32 @@ class StudentLocalizer:
         delta_distance = abs(delta_motion[0])
         self._recovery_translation_m += delta_distance
         self._recovery_translation_since_evidence_m += delta_distance
+        valid_modes = []
         for hypothesis in self._recovery_hypotheses:
-            hypothesis.pose = self._propagate_pose(hypothesis.pose, delta_motion)
-
-        if not self._recovery_hypotheses or not selected_scan:
+            proposal = self._propagate_pose(hypothesis.pose, delta_motion)
+            if occupancy_grid.footprint_path_clear(
+                hypothesis.pose.x, hypothesis.pose.y,
+                proposal.x, proposal.y, self.robot_radius_m,
+            ):
+                hypothesis.pose = proposal
+                valid_modes.append(hypothesis)
+            else:
+                self._wall_rejected_modes_step += 1
+                self._record_rejected_position(proposal.x, proposal.y)
+        if self._wall_rejected_modes_step:
+            self._wall_rejected_total += self._wall_rejected_modes_step
+            self._recovery_hypotheses = valid_modes
+            # Reflect mode elimination immediately, not only after the next
+            # translated sensing view (which may never arrive).
+            self._rebuild_recovery_particles(occupancy_grid)
+        if not self._recovery_hypotheses:
+            # All map-relative poses became physically impossible. Start a
+            # new search from the current LiDAR scan; do not trust the old one.
+            self._start_global_search(
+                occupancy_grid, selected_scan, started_from_loss=True
+            )
+            return "searching"
+        if not selected_scan:
             return "searching"
         if (
             self._recovery_translation_since_evidence_m
@@ -815,8 +1023,14 @@ class StudentLocalizer:
         self._recovery_observation_count += 1
         probabilities = self._score_recovery_view(selected_scan, occupancy_grid)
         probabilities = self._prune_negligible_recovery_modes(probabilities)
+        status = self._classify_recovery(probabilities)
+        if status != "resolved":
+            added = self._maybe_refresh_global_modes(selected_scan, occupancy_grid)
+            if added:
+                probabilities = self._recovery_probabilities()
+                status = self._classify_recovery(probabilities)
         self._rebuild_recovery_particles(occupancy_grid)
-        return self._classify_recovery(probabilities)
+        return status
 
 
     def _finish_recovery(self, occupancy_grid) -> None:
@@ -953,11 +1167,31 @@ class StudentLocalizer:
         occupancy_grid,
     ) -> Pose2D:
         self._just_recovered = False
-        self.particles = [
-            self._propagate_particle(particle, delta_motion)
-            for particle in self.particles
+        self._wall_rejected_particles_step = 0
+        self._wall_rejected_modes_step = 0
+        self._update_index += 1
+        self._wall_rejected_recent = [
+            item for item in self._wall_rejected_recent if item[2] > self._update_index
         ]
         selected_scan = self._select_scan_points(scan_points_robot)
+        if occupancy_grid is not None and self.particles:
+            self._raw_grid = occupancy_grid
+            valid_count = self._propagate_valid_particles(delta_motion, occupancy_grid)
+            if valid_count == 0 and not self._recovery_active:
+                if selected_scan:
+                    self._ensure_distance_field(occupancy_grid)
+                    self._start_global_search(
+                        occupancy_grid, selected_scan, started_from_loss=True
+                    )
+                else:
+                    self.initialize(occupancy_grid, initialization_mode="global_free_space")
+                    self._state = "LOST"
+                return self.get_estimate()
+        else:
+            self.particles = [
+                self._propagate_particle(particle, delta_motion)
+                for particle in self.particles
+            ]
 
         if selected_scan and occupancy_grid is not None and self.particles:
             self._ensure_distance_field(occupancy_grid)
@@ -1040,9 +1274,53 @@ class StudentLocalizer:
             "just_recovered": self._just_recovered,
         }
 
+    def _dominant_cluster_statistics(self) -> tuple[float, float, float]:
+        """Local RMS dispersion and particle mass near the leading recovery pose.
+
+        The ordinary global spread intentionally includes tiny, distant pose
+        alternatives. It is appropriate for *confirmed* MCL TRACKING but can
+        prevent provisional navigation even when >99.5% of the recovery belief
+        is in a tight, stable cluster. This measure excludes remote aliases;
+        the cautious gate *separately* requires posterior dominance and many
+        translated LiDAR observations before using it.
+        """
+        if not self._recovery_active or not self._recovery_hypotheses or not self.particles:
+            return 999.0, 999.0, 0.0
+        pose = self._recovery_hypotheses[0].pose
+        total = sum(max(0.0, particle.weight) for particle in self.particles)
+        if total <= 0.0:
+            return 999.0, 999.0, 0.0
+        local_mass = 0.0
+        position_square_sum = 0.0
+        heading_square_sum = 0.0
+        for particle in self.particles:
+            weight = max(0.0, particle.weight)
+            distance = hypot(particle.x - pose.x, particle.y - pose.y)
+            angle = abs(wrap_angle(particle.theta - pose.theta))
+            if distance > 0.28 or angle > 0.45:
+                continue
+            local_mass += weight
+            position_square_sum += weight * distance * distance
+            heading_square_sum += weight * angle * angle
+        if local_mass <= 0.0:
+            return 999.0, 999.0, 0.0
+        return (
+            sqrt(position_square_sum / local_mass),
+            sqrt(heading_square_sum / local_mass),
+            local_mass / total,
+        )
+
     def get_debug_diagnostics(self) -> dict:
         """Extra fields kept separate from the fixed Task 1 diagnostics API."""
         diagnostics = self.get_diagnostics()
+        dominant_position, dominant_heading, dominant_fraction = (
+            self._dominant_cluster_statistics()
+        )
+        diagnostics.update({
+            "dominant_position_spread_m": dominant_position,
+            "dominant_heading_spread_rad": dominant_heading,
+            "dominant_particle_fraction": dominant_fraction,
+        })
         diagnostics.update(
             {
                 "bad_measurement_count": self._bad_measurement_count,
@@ -1050,8 +1328,31 @@ class StudentLocalizer:
                 "recovery_hypothesis_count": len(self._recovery_hypotheses),
                 "recovery_translation_m": self._recovery_translation_m,
                 "recovery_observation_count": self._recovery_observation_count,
+                "recovery_global_refresh_count": self._recovery_refresh_count,
+                "recovery_global_new_modes": self._recovery_refresh_new_modes,
                 "recovery_active": self._recovery_active,
                 "recovery_ambiguous": self._recovery_ambiguous,
+                "wall_rejected_particles_step": self._wall_rejected_particles_step,
+                "wall_rejected_modes_step": self._wall_rejected_modes_step,
+                "wall_rejected_total": self._wall_rejected_total,
+                # These positions are diagnostic-only, not live particles.
+                "wall_rejected_positions": tuple(
+                    (x, y) for x, y, _ in self._wall_rejected_recent
+                ),
+                # Extra debug-only fields, not part of the fixed T1/T5 API.
+                "recovery_competitor_score_margin": (
+                    self._recovery_hypotheses[0].mean_measurement_score()
+                    - max(
+                        h.mean_measurement_score()
+                        for h in self._recovery_hypotheses[1:]
+                    )
+                    if len(self._recovery_hypotheses) > 1
+                    else None
+                ),
+                "recovery_evidence_ready": (
+                    self._recovery_translation_m >= self.RECOVERY_AMBIGUOUS_TRANSLATION_M
+                    and self._recovery_observation_count >= self.RECOVERY_AMBIGUOUS_OBSERVATIONS
+                ),
             }
         )
         return diagnostics

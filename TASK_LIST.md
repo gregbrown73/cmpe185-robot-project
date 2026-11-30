@@ -1,5 +1,16 @@
 # CMPE 185 Autonomous Indoor Delivery - Task List
 
+> **Implementation snapshot (November 29, 2026):** The integrated project now
+> contains the T5 localization/runtime and recovery controller, T6 dynamic A*
+> route manager, T7 temporary obstacle avoidance, and T8 experiment-mode and
+> controller integration. These task sections below are the *original team
+> agreements*, not a verbatim description of the final implementation. In
+> particular, the final system uses a finer planning grid, adaptive clearance,
+> and optional cautious localization that extend the original plan. The
+> remaining demonstrated issue is intermittent false kidnapped-robot
+> localization; it is not considered fully solved. See
+> `docs/T5_T8_PREPUSH_STATUS.md` for the current release status and checks.
+
 This plan starts from the calibrated odometry baseline and keeps the starter
 project intact until each implementation task actually needs a change.
 
@@ -576,9 +587,10 @@ py tools\run_task1_scenarios.py
 This runs the Python regression suite and then automated Webots nominal, uncertain-start, and
 official `K` scenarios. The runner temporarily swaps in the test-only Supervisor fixture under
 `tests/webots/` and restores the original production Supervisor afterward; the student controller
-still receives no ground-truth pose. Normal evaluation logs and the summary remain in `results/`,
-while MCL/console logs remain in `runlogs/`. Use `--bundle-results` only when an additional
-timestamped `task1_results/<timestamp>/` copy is wanted for sharing.
+still receives no ground-truth pose. Current implementation stores all evaluation, MCL, and controller logs together in
+`results/run_*/`; automated scenario summaries are in `results/task1_suite_*/`.
+Historical logs are in `results/archive/`. Use `--bundle-results` for optional
+`results/task1_bundles/<timestamp>/` copies.
 
 For route-history coverage, also run:
 
@@ -1024,6 +1036,13 @@ protects against false alias collapse caused by posterior-only dominance, probab
 of scan-consistent alternate modes, double-counted recovery translation, false uncertain-start
 PASS results, and accidental nonstandard output-folder behavior. The final Webots sweep passed
 nominal, uncertain-start, and kidnapped-robot tests at K = 10 s, 30 s, and 50 s.
+
+**Live validation update (2026-11-23):** T5 unit/integration interfaces are implemented,
+but the latest kidnapped-robot run remained safely `LOCALIZING` with four
+LiDAR-consistent hypotheses after exhausting its motion budget; unique
+relocalization in this symmetric scenario has not been demonstrated. This
+does not invalidate the earlier scenario-specific automated tests. See
+`docs/T3_T5_STATUS.md` for reproducible run evidence.
 
 ### Fixed decisions for T5
 

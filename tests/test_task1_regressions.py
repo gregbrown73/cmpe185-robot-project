@@ -210,7 +210,7 @@ class Task1RunnerRegressionTests(unittest.TestCase):
                 task1_runner.PRODUCTION_SUPERVISOR = old_production
                 task1_runner.TASK1_SUPERVISOR_FIXTURE = old_fixture
 
-    def test_default_summary_stays_in_normal_results_folder(self) -> None:
+    def test_default_summary_stays_in_its_own_suite_folder(self) -> None:
         with TemporaryDirectory() as directory:
             old_root = task1_runner.PROJECT_ROOT
             try:
@@ -220,7 +220,7 @@ class Task1RunnerRegressionTests(unittest.TestCase):
                     [{"check": "unit_tests", "pass": "true", "notes": "ok"}],
                     "20261117_120000",
                 )
-                self.assertEqual(path.parent, Path(directory) / "results")
+                self.assertEqual(path.parent, Path(directory) / "results" / "task1_suite_20261117_120000")
                 self.assertFalse((Path(directory) / "task1_results").exists())
             finally:
                 task1_runner.PROJECT_ROOT = old_root

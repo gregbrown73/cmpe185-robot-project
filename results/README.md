@@ -1,57 +1,47 @@
-# Evaluation results
+# All output in one results folder
 
-The evaluation Supervisor writes `run_YYYYMMDD_HHMMSS.csv` files here. Teams
-should commit selected final CSV files or include them in the submitted ZIP,
-along with the random seed and scenario configuration used for each run.
+New Webots sessions are written into separate `results/run_.../` directories:
 
-## Baseline registry
+```
+results/
+  run_YYYYMMDD_HHMMSS_ffffff_pPID/
+    mcl.csv                  # MCL states, hypotheses, and exploration status
+    student.csv              # controller diagnostics and events
+    student.manifest.json    # experiment configuration
+    evaluation.csv           # Supervisor ground truth (evaluation only)
+    evaluation_02.csv        # optional: press N for another evaluation segment
+  archive/
+    results/                 # untouched historical result files and baselines
+      baseline_original_0574/
+      baseline_calibrated_05691/
+      ...
+    runlogs/                 # untouched historical MCL and validation logs
+      baseline_original_0574/
+      baseline_calibrated_05691/
+      ...
+```
 
-- `baseline_original_0574/baseline_webots_original_0574_20261115_175013.csv` — pre-width-tuning Webots baseline using
-  `effective_track_width_m = 0.0574`. It completed the route but recorded only
-  2/4 ground-truth goals; its plot and summary are beside the CSV as the
-  original comparison/failure record.
-- `baseline_original_0574/deterministic_baseline_original_0574_20261115_174946.csv` — deterministic
-  simulator result for the original `0.0574` configuration. It passed 4/4
-  goals; its plot and summary are beside the CSV.
-- `baseline_calibrated_05691/baseline_webots_calibrated_05691_20261115_180520.csv` — passing calibrated Webots baseline using
-  `effective_track_width_m = 0.05691`. It reached 4/4 goals, completed 23/23
-  waypoints, had zero collisions, and finished within the HOME tolerance.
-- `baseline_calibrated_05691/deterministic_baseline_width_05691_20261115_180455.csv` — deterministic
-  simulator result for the same `0.05691` configuration. It passed 4/4 goals;
-  its plot and summary are beside the CSV.
-- Calibrated configuration-change metadata:
-  `../runlogs/baseline_calibrated_05691/00_configuration_change.txt`.
-- Original baseline health and analysis logs:
-  `../runlogs/baseline_original_0574/`.
-- Calibrated baseline health, calibration, and analysis logs:
-  `../runlogs/baseline_calibrated_05691/`.
+All 36 historical files were moved into `archive/` without changing their
+contents or names. No new file is written in the legacy `runlogs/` location; all new
+sessions and historical archives are contained within `results/`. The original records still have their original
+paths embedded in some manifests; those are historical provenance, not live
+paths. `tools/check_t5_recovery.py` and `tools/analyze_run.py` continue to
+recognize the archived legacy CSVs.
 
-## Which baseline to compare against
+### Recovery status
 
-Use the **calibrated live Webots baseline** as the primary comparison for live
-world experiments:
+If active localization cannot find a safe, informative direction, it prints
+one fallback notice to the Webots console and attempts a bounded fixed-pattern
+cycle. If movement budget or repeated blocked actions exhaust the attempt, it
+prints one `Recovery exploration EXHAUSTED` notice and stops the robot.
+**Webots itself keeps running.** MCL may still report `recovery_active=1`:
+that flag is about the *belief search*, not physical motion. The new MCL CSV
+fields `active_exploration_strategy=exhausted` and
+`active_exploration_stop_reason=...` explicitly distinguish the conditions.
 
-`baseline_calibrated_05691/baseline_webots_calibrated_05691_20261115_180520.csv`
+To inspect the latest session:
 
-It uses the current `effective_track_width_m = 0.05691` and measures the
-encoder-based estimate against Webots ground truth, so it is the meaningful
-baseline for judging MCL, planning, avoidance, and SLAM in the live world.
-
-For tests run with `python tools/simulate_baseline.py`, compare against the
-**calibrated deterministic baseline** instead:
-
-`baseline_calibrated_05691/deterministic_baseline_width_05691_20261115_180455.csv`
-
-The original `0.0574` files are historical records only. Keep them to show the
-pre-calibration behavior and the failed live run, but do not use them as the
-main benchmark for new data. The deterministic original and calibrated plots
-both show zero position/heading error because that simulator uses an idealized
-plant and the same motion parameters as its odometry reference by default; it
-is a software/regression check, not evidence that live odometry has no drift.
-
-Always compare like with like: same execution environment, track-width value,
-world/map, scenario, goal order, and metric definitions.
-
-The CSVs and generated plots are locally ignored by Git, so copy selected final
-artifacts into the submitted ZIP when required.
-
+```powershell
+py tools/check_t5_recovery.py
+py tools/analyze_run.py
+```

@@ -109,6 +109,16 @@ class LocalizationTests(unittest.TestCase):
         second_poses = [(p.x, p.y, p.theta) for p in second.particles]
         self.assertEqual(first_poses, second_poses)
 
+    def test_configured_rng_seed_reproduces_global_particles(self) -> None:
+        def locations(seed: int):
+            localizer = StudentLocalizer(
+                (-3.2, -2.2, 0.0), particle_count=25, random_seed=seed
+            )
+            localizer.initialize(self.grid, initialization_mode="global_free_space")
+            return [(p.x, p.y, p.theta) for p in localizer.particles]
+        self.assertEqual(locations(185), locations(185))
+        self.assertNotEqual(locations(185), locations(186))
+
     def test_weight_normalization_and_resampling_are_safe(self) -> None:
         localizer = self.make_localizer(particle_count=4)
         localizer.particles = [

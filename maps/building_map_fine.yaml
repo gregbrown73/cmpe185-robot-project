@@ -1,0 +1,12 @@
+image: building_map_fine.csv
+resolution: 0.05
+origin: [-4.0, -3.0, 0.0]
+width: 160
+height: 120
+occupied_value: 100
+free_value: 0
+unknown_value: -1
+row_order: top_to_bottom
+inflation_radius: 0.20
+coordinate_frame: "x right, y up, theta counterclockwise"
+notes: "A* and display use precise 5-cm static geometry; MCL uses building_map.yaml at 10 cm."

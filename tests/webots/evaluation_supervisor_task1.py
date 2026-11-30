@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STARTER_DIR = PROJECT_ROOT / "controllers" / "project_starter"
 sys.path.insert(0, str(STARTER_DIR))
 
+from run_storage import directory_from_run_id  # noqa: E402
 from coordinate_frames import (  # noqa: E402
     is_non_floor_contact,
     project_pose_from_webots,
@@ -60,6 +61,8 @@ class EvaluationSupervisor:
         "ground_truth_path_length_m",
         "mission_complete_reported",
         "mode",
+        "auto_scenario",
+        "auto_blocker_state",
     ]
 
     def __init__(self) -> None:
@@ -96,13 +99,23 @@ class EvaluationSupervisor:
         self.completed_message_printed = False
         self.log_handle = None
         self.log_writer = None
+        self.run_directory = None
+        self.log_sequence = 0
         self.auto_scenario = os.environ.get("CMPE185_AUTO_SCENARIO", "").strip().lower()
         self.auto_duration_s = float(os.environ.get("CMPE185_AUTO_DURATION_S", "0") or 0.0)
         self.auto_kidnap_time_s = float(
             os.environ.get("CMPE185_AUTO_KIDNAP_TIME_S", "20.0") or 20.0
         )
         self.auto_action_done = False
-        self.start_new_log()
+        self.auto_blocker_state = "original"
+        self.auto_blocker_place_s = float(os.environ.get(
+            "CMPE185_AUTO_BLOCKER_PLACE_S", "10.0"
+        ))
+        self.auto_blocker_release_s = float(os.environ.get(
+            "CMPE185_AUTO_BLOCKER_RELEASE_S", "140.0"
+        ))
+        self.auto_blocker_placement_done = False
+        self.auto_blocker_release_done = False
         self.print_controls()
         self.configure_automated_scenario()
 
@@ -119,16 +132,34 @@ class EvaluationSupervisor:
         """Optional development harness; never sends truth to the student controller."""
         if not self.auto_scenario:
             return
-        if self.auto_scenario not in {"nominal", "uncertain_start", "kidnap"}:
+        if self.auto_scenario not in {"nominal", "uncertain_start", "kidnap", "mission", "obstacle", "home_leg"}:
             raise ValueError(
-                "CMPE185_AUTO_SCENARIO must be nominal, uncertain_start, or kidnap"
+                "CMPE185_AUTO_SCENARIO must be nominal, uncertain_start, kidnap, mission, or obstacle"
             )
         if self.auto_duration_s <= 0.0:
             self.auto_duration_s = {
                 "nominal": 20.0,
                 "uncertain_start": 15.0,
                 "kidnap": 70.0,
+                "mission": 720.0,
+                "obstacle": 720.0,
+                "home_leg": 240.0,
             }[self.auto_scenario]
+        if self.auto_scenario in {"mission", "obstacle"}:
+            # Test-only setup: remove the movable blocker from the delivery
+            # workspace for the unobstructed control. Restore on process exit
+            # by restarting the original world, never by editing the world file.
+            self.park_blocker()
+        if self.auto_scenario == "home_leg":
+            # TEST ONLY: jump to the already-supplied Goal C and mark the
+            # earlier goals complete. Controller startup reads the same env
+            # flag, so its wheel odometry and MCL prior start at the same pose.
+            pose = self.required_goals[-2]
+            self.set_robot_pose((float(pose[0]), float(pose[1]), math.pi))
+            self.goals_reached = len(self.required_goals) - 1
+            self.block_node.getField("translation").setSFVec3f([0., 0., 0.18])
+            self.auto_blocker_state = "placed"
+            print("[TASK67-AUTO] HOME LEG: robot at Goal C; red blocker at map center", flush=True)
         if self.auto_scenario == "uncertain_start":
             # Development-only hidden start. The student controller receives
             # only a global prior and never this pose. Keep the default well
@@ -160,6 +191,31 @@ class EvaluationSupervisor:
         if not self.auto_scenario:
             return False
         now = self.supervisor.getTime()
+        if self.auto_scenario == "obstacle":
+            if not self.auto_blocker_placement_done and now >= self.auto_blocker_place_s:
+                # Automated route-interruption location: this lies directly
+                # on the initially planned left-corridor leg at 0.20m static
+                # inflation. Manual 1/2/3 positions are left unchanged.
+                self.block_node.getField("translation").setSFVec3f(
+                    [-2.35, 0.0, 0.18]
+                )
+                self.auto_blocker_state = "placed"
+                self.auto_blocker_placement_done = True
+                print(f"[TASK67-AUTO] blocker PLACED at t={now:.3f}s", flush=True)
+            if (self.auto_blocker_placement_done and
+                    not self.auto_blocker_release_done and
+                    now >= self.auto_blocker_release_s):
+                self.park_blocker()
+                self.auto_blocker_release_done = True
+                print(f"[TASK67-AUTO] blocker RELEASED at t={now:.3f}s", flush=True)
+        if self.auto_scenario in {"mission", "obstacle", "home_leg"} and \
+                self.goals_reached >= len(self.required_goals):
+            print(f"[TASK67-AUTO] completed all {len(self.required_goals)} goals "
+                  f"at t={now:.3f}s", flush=True)
+            if self.log_handle is not None:
+                self.log_handle.flush()
+            self.supervisor.simulationQuit(0)
+            return True
         if (
             self.auto_scenario == "kidnap"
             and not self.auto_action_done
@@ -177,12 +233,16 @@ class EvaluationSupervisor:
         return False
 
     def start_new_log(self) -> None:
+        """Rotate evaluation CSV within the controller's run directory (N key)."""
+        if self.run_directory is None:
+            # Before the first telemetry packet we do not yet know the run ID.
+            print("Evaluation log pending controller telemetry")
+            return
         if self.log_handle is not None:
             self.log_handle.close()
-        results_dir = PROJECT_ROOT / "results"
-        results_dir.mkdir(exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        path = results_dir / f"run_{stamp}.csv"
+        self.log_sequence += 1
+        suffix = "" if self.log_sequence == 1 else f"_{self.log_sequence:02d}"
+        path = self.run_directory / f"evaluation{suffix}.csv"
         self.log_handle = path.open("w", newline="", encoding="utf-8")
         self.log_writer = csv.DictWriter(self.log_handle, fieldnames=self.FIELDNAMES)
         self.log_writer.writeheader()
@@ -192,9 +252,24 @@ class EvaluationSupervisor:
         self.last_collision_time = -float("inf")
         self.previous_position = None
         self.path_length = 0.0
-        self.goals_reached = 0
+        self.goals_reached = (len(self.required_goals) - 1
+                              if getattr(self, "auto_scenario", "") == "home_leg" else 0)
         self.completed_message_printed = False
         print(f"Evaluation log: {path}")
+
+    def bind_run_from_telemetry(self) -> None:
+        """Join the student's output directory via a validated telemetry ID."""
+        run_id = self.latest_telemetry.get("run_id")
+        directory = directory_from_run_id(PROJECT_ROOT, run_id)
+        if directory is not None and directory != self.run_directory:
+            directory.mkdir(parents=True, exist_ok=True)
+            if self.log_handle is not None:
+                self.log_handle.close()
+            self.log_handle = None
+            self.log_writer = None
+            self.run_directory = directory
+            self.log_sequence = 0
+            self.start_new_log()
 
     def read_telemetry(self) -> None:
         while self.receiver.getQueueLength() > 0:
@@ -210,6 +285,7 @@ class EvaluationSupervisor:
             except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as error:
                 print(f"Ignored malformed telemetry: {error}")
             self.receiver.nextPacket()
+        self.bind_run_from_telemetry()
 
     def ground_truth_pose(self) -> tuple[float, float, float]:
         return project_pose_from_webots(
@@ -288,10 +364,17 @@ class EvaluationSupervisor:
             "ground_truth_path_length_m": f"{self.path_length:.6f}",
             "mission_complete_reported": int(bool(self.latest_telemetry.get("mission_complete", False))),
             "mode": self.latest_telemetry.get("mode", ""),
+            "auto_scenario": self.auto_scenario,
+            "auto_blocker_state": self.auto_blocker_state,
         }
         self.log_writer.writerow(row)
         if self.step_count % 20 == 0:
             self.log_handle.flush()
+
+    def park_blocker(self) -> None:
+        # A test-fixture-only parking position outside the enclosed map.
+        self.block_node.getField("translation").setSFVec3f([6.0, 6.0, 0.18])
+        self.auto_blocker_state = "parked"
 
     def move_blocker(self, index: int) -> None:
         positions = [
@@ -332,7 +415,7 @@ class EvaluationSupervisor:
                 gt_pose = self.ground_truth_pose()
                 contact_now = self.detect_non_floor_contact()
                 self.update_metrics(gt_pose, contact_now)
-                if self.step_count % self.config["evaluation"]["log_every_steps"] == 0:
+                if self.log_writer is not None and self.step_count % self.config["evaluation"]["log_every_steps"] == 0:
                     self.write_log_row(gt_pose, contact_now)
                 if self.goals_reached == len(self.required_goals) and not self.completed_message_printed:
                     print(

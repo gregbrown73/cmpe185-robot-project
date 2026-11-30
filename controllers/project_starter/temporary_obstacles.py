@@ -1,0 +1,400 @@
+"""Temporary planning obstacles built from confirmed LiDAR observations."""
+
+# TASK 7: Temporary obstacle confirmation, expiry, and planning-map support.
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import atan2, ceil, cos, hypot, isfinite, pi, sin, sqrt
+
+from occupancy_grid import OccupancyGrid
+
+
+@dataclass
+class _PendingCell:
+    """Confirmation bookkeeping for one dynamic-obstacle cell."""
+
+    count: int
+    last_seen_s: float
+
+
+def _pose_xytheta(pose: object) -> tuple[float, float, float]:
+    """Read a project Pose2D or a three-value pose sequence."""
+    if hasattr(pose, "x") and hasattr(pose, "y") and hasattr(pose, "theta"):
+        return float(pose.x), float(pose.y), float(pose.theta)
+    try:
+        return float(pose[0]), float(pose[1]), float(pose[2])  # type: ignore[index]
+    except (IndexError, KeyError, TypeError) as exc:
+        raise TypeError("pose must provide x, y, and theta") from exc
+
+
+class TemporaryObstacleLayer:
+    """Track confirmed dynamic cells without modifying the static map."""
+
+    def __init__(self, confirmation_count: int = 3, ttl_s: float = 5.0) -> None:
+        # Confirmation and expiry are deliberately conservative so one noisy
+        # LiDAR return cannot permanently alter the planning map.
+        if confirmation_count < 1:
+            raise ValueError("confirmation_count must be positive")
+        if ttl_s <= 0.0:
+            raise ValueError("ttl_s must be positive")
+        self.confirmation_count = int(confirmation_count)
+        self.ttl_s = float(ttl_s)
+        # Confirmations use the normal MCL map; the A* map may have smaller
+        # cells. Keep the source grid so confirmed physical surfaces can be
+        # projected into the finer planning frame without index confusion.
+        self._observation_grid: OccupancyGrid | None = None
+        self._pending: dict[tuple[int, int], _PendingCell] = {}
+        self._active: dict[tuple[int, int], float] = {}
+        self._clear_scan_count: dict[tuple[int, int], int] = {}
+        self.version = 0
+
+    @staticmethod
+    def _neighboring(a: tuple[int, int], b: tuple[int, int]) -> bool:
+        """Return true when cells are the same or directly neighboring."""
+        return max(abs(a[0] - b[0]), abs(a[1] - b[1])) <= 1
+
+    @staticmethod
+    def _find_neighbor(
+        cells: dict[tuple[int, int], object],
+        cell: tuple[int, int],
+    ) -> tuple[int, int] | None:
+        """Find a same/neighboring cell in a pending or active collection."""
+        return next((candidate for candidate in cells if TemporaryObstacleLayer._neighboring(candidate, cell)), None)
+
+    @staticmethod
+    def _planning_representatives(
+        cells: set[tuple[int, int]],
+        cluster_radius_cells: int = 3,
+    ) -> set[tuple[int, int]]:
+        """Compress one obstacle's nearby LiDAR hit cells to one planning seed."""
+        representatives: set[tuple[int, int]] = set()
+        remaining = set(cells)
+        while remaining:
+            cluster = {remaining.pop()}
+            changed = True
+            while changed:
+                changed = False
+                for candidate in tuple(remaining):
+                    if any(
+                        max(abs(candidate[0] - member[0]), abs(candidate[1] - member[1]))
+                        <= cluster_radius_cells
+                        for member in cluster
+                    ):
+                        remaining.remove(candidate)
+                        cluster.add(candidate)
+                        changed = True
+            mean_row = sum(cell[0] for cell in cluster) / len(cluster)
+            mean_col = sum(cell[1] for cell in cluster) / len(cluster)
+            representatives.add(
+                min(
+                    cluster,
+                    key=lambda cell: (cell[0] - mean_row) ** 2 + (cell[1] - mean_col) ** 2,
+                )
+            )
+        return representatives
+
+    @staticmethod
+    def _world_point(
+        pose: tuple[float, float, float],
+        point_robot: tuple[float, float],
+    ) -> tuple[float, float]:
+        """Transform robot FLU coordinates into the project world frame."""
+        x, y, theta = pose
+        forward, left = point_robot
+        c = cos(theta)
+        s = sin(theta)
+        return x + c * forward - s * left, y + s * forward + c * left
+
+    @staticmethod
+    def _near_static_occupied(
+        static_grid: OccupancyGrid,
+        world_x: float,
+        world_y: float,
+        radius_m: float = 0.15,
+    ) -> bool:
+        """Ignore observations on or immediately beside known static walls."""
+        cell = static_grid.world_to_cell(world_x, world_y)
+        if not static_grid.in_bounds(*cell):
+            return True
+        radius_cells = ceil(radius_m / static_grid.resolution) + 1
+        for row in range(cell[0] - radius_cells, cell[0] + radius_cells + 1):
+            for col in range(cell[1] - radius_cells, cell[1] + radius_cells + 1):
+                if not static_grid.in_bounds(row, col) or not static_grid.occupied(row, col):
+                    continue
+                center_x, center_y = static_grid.cell_to_world(row, col)
+                if hypot(world_x - center_x, world_y - center_y) <= radius_m + sqrt(2.0) * static_grid.resolution / 2.0:
+                    return True
+        return False
+
+    def _expire(self, time_s: float) -> bool:
+        """Remove expired confirmed cells and advance the planning version."""
+        expired = [cell for cell, expiry in self._active.items() if time_s >= expiry]
+        for cell in expired:
+            del self._active[cell]
+            self._clear_scan_count.pop(cell, None)
+        if expired:
+            self.version += 1
+        return bool(expired)
+
+    @staticmethod
+    def _expected_static_range(
+        grid: OccupancyGrid, origin: tuple[float, float],
+        direction: tuple[float, float], measured_range: float,
+        margin_m: float,
+    ) -> float:
+        """Ray trace only far enough to distinguish a new hit from mapped walls.
+
+        This is an additional gate on top of the endpoint/wall exclusion. It
+        prevents pose/grid discretization error near a static wall from being
+        added as a free-space dynamic obstacle. A genuine box surface should
+        be measurably *in front of* the predicted static surface.
+        """
+        step = max(0.0125, grid.resolution * 0.35)
+        look_to = measured_range + margin_m
+        count = ceil(look_to / step)
+        for i in range(1, count + 1):
+            distance = min(i * step, look_to)
+            x = origin[0] + direction[0] * distance
+            y = origin[1] + direction[1] * distance
+            if grid.world_occupied(x, y):
+                return distance
+        return float('inf')
+
+    def observe(
+        self,
+        scan_points_robot: list[tuple[float, float]],
+        pose: object,
+        static_grid: OccupancyGrid,
+        time_s: float,
+        localization_state: str = "TRACKING",
+    ) -> bool:
+        """Confirm LiDAR surfaces clearly closer than the static map predicts.
+
+        Only measurements made with a trusted MCL pose update this layer.
+        Cell votes are counted once per scan (not once per LiDAR point).
+        """
+        now = float(time_s)
+        self._observation_grid = static_grid
+        changed = self._expire(now)
+        self._pending = {
+            cell: pending for cell, pending in self._pending.items()
+            if now - pending.last_seen_s <= self.ttl_s
+        }
+        if localization_state != "TRACKING":
+            return changed
+
+        robot_pose = _pose_xytheta(pose)
+        # A temporary observation is not permanent occupancy. A subsequent
+        # LiDAR ray that clearly passes beyond its former surface is evidence
+        # that the cell has become free. Require three consecutive clear scans
+        # before erasing it to avoid flicker from noisy or grazing rays.
+        valid_rays = []
+        for point in scan_points_robot:
+            try:
+                px, py = float(point[0]), float(point[1])
+            except (IndexError, TypeError, ValueError):
+                continue
+            distance = hypot(px, py)
+            if isfinite(distance) and .05 <= distance <= 4.0:
+                valid_rays.append((atan2(py, px), distance))
+        for cell in tuple(self._active):
+            center_x, center_y = static_grid.cell_to_world(*cell)
+            delta_x = center_x - robot_pose[0]
+            delta_y = center_y - robot_pose[1]
+            distance = hypot(delta_x, delta_y)
+            if distance <= 0.15:
+                # At very close range, a nearby face can dominate many rays;
+                # rely on the expiry or future observations from farther away.
+                self._clear_scan_count[cell] = 0
+                continue
+            bearing = atan2(delta_y, delta_x) - robot_pose[2]
+            bearing = (bearing + pi) % (2*pi) - pi
+            closest = min(
+                valid_rays,
+                key=lambda ray: abs((ray[0] - bearing + pi) % (2*pi) - pi),
+                default=None,
+            )
+            if closest is None:
+                continue
+            bearing_error = abs((closest[0] - bearing + pi) % (2*pi) - pi)
+            # Account for a hit's sub-cell position. The stored center can
+            # differ by ~half a coarse cell from the actual observed ray.
+            angular_tolerance = atan2(static_grid.resolution * .75, distance) + .015
+            passed = bearing_error < angular_tolerance and closest[1] > distance + .20
+            if passed:
+                count = self._clear_scan_count.get(cell, 0) + 1
+                if count >= 3:
+                    del self._active[cell]
+                    self._clear_scan_count.pop(cell, None)
+                    self.version += 1
+                    changed = True
+                else:
+                    self._clear_scan_count[cell] = count
+            else:
+                self._clear_scan_count[cell] = 0
+        # One representative LiDAR hit per cell bounds raycasting work and
+        # preserves an obstacle's *full width*, not just one cluster center.
+        candidates: dict[tuple[int, int], tuple[float, float, float]] = {}
+        for point in scan_points_robot:
+            try:
+                forward, left = float(point[0]), float(point[1])
+            except (IndexError, TypeError, ValueError):
+                continue
+            distance = hypot(forward, left)
+            if not isfinite(distance) or not (0.05 <= distance <= 4.0):
+                continue
+            world_x, world_y = self._world_point(robot_pose, (forward, left))
+            cell = static_grid.world_to_cell(world_x, world_y)
+            if (not static_grid.in_bounds(*cell)
+                    or self._near_static_occupied(static_grid, world_x, world_y)):
+                continue
+            if cell not in candidates or distance < candidates[cell][0]:
+                candidates[cell] = (distance, world_x, world_y)
+
+        # A map endpoint at (roughly) the same range is a wall, not a new
+        # obstacle. The 0.20-m discrepancy margin handles scan/pose noise and
+        # Webots LiDAR origin offsets without suppressing a nearer cargo box.
+        margin = max(0.20, 2.0 * static_grid.resolution)
+        for cell, (distance, world_x, world_y) in candidates.items():
+            direction = ((world_x - robot_pose[0]) / distance,
+                         (world_y - robot_pose[1]) / distance)
+            predicted = self._expected_static_range(
+                static_grid, robot_pose[:2], direction, distance, margin
+            )
+            if predicted <= distance + margin:
+                continue
+            if cell in self._active:
+                self._active[cell] = now + self.ttl_s
+                self._clear_scan_count[cell] = 0
+                continue
+            if cell not in self._pending:
+                self._pending[cell] = _PendingCell(0, now)
+            pending = self._pending[cell]
+            pending.count += 1
+            pending.last_seen_s = now
+            if pending.count >= self.confirmation_count:
+                self._active[cell] = now + self.ttl_s
+                del self._pending[cell]
+                self.version += 1
+                changed = True
+        return changed
+
+    def build_planning_grid(
+        self,
+        static_grid: OccupancyGrid,
+        inflation_radius_m: float = 0.20,
+        time_s: float = 0.0,
+        start_xy: tuple[float, float] | None = None,
+        *,
+        dynamic_inflation_radius_m: float | None = None,
+    ) -> OccupancyGrid:
+        """Use full static-wall clearance, independent dynamic clearance.
+
+        Unlike inflating the union by 0.20 m, separate dynamic clearance does
+        not invent a passage-closing wall for a small movable object. A start
+        already within dynamic padding may escape *only through physically
+        clear cells*; the static 0.20-m wall clearance is never carved away.
+        """
+        self._expire(float(time_s))
+        static_clear = static_grid.inflated(float(inflation_radius_m))
+        cells = [row[:] for row in static_clear.cells]
+        dyn_clearance = (float(inflation_radius_m) if dynamic_inflation_radius_m is None
+                         else float(dynamic_inflation_radius_m))
+        if dyn_clearance < 0.0:
+            raise ValueError('dynamic inflation must not be negative')
+        radius_cells = ceil(dyn_clearance / static_grid.resolution)
+        observation_grid = self._observation_grid or static_grid
+        for observed_row, observed_col in self._active:
+            source_x, source_y = observation_grid.cell_to_world(observed_row, observed_col)
+            source_row, source_col = static_grid.world_to_cell(source_x, source_y)
+            for row in range(source_row - radius_cells, source_row + radius_cells + 1):
+                for col in range(source_col - radius_cells, source_col + radius_cells + 1):
+                    if (static_grid.in_bounds(row, col)
+                            and hypot(row-source_row, col-source_col) * static_grid.resolution
+                            <= dyn_clearance + 1e-9):
+                        cells[row][col] = static_grid.occupied_value
+        planning = OccupancyGrid(
+            cells, static_grid.resolution, static_grid.origin_x,
+            static_grid.origin_y, static_grid.occupied_value,
+            inflation_radius_m=static_grid.inflation_radius_m,
+        )
+        if start_xy is None:
+            return planning
+        start = static_grid.world_to_cell(*start_xy)
+        if not static_grid.in_bounds(*start) or not planning.occupied(*start):
+            return planning
+
+        # A robot may have been pushed or steered inside the *clearance padding*
+        # of a wall, while its actual circular footprint remains collision-free.
+        # Previously such a start returned INVALID_START forever; an already
+        # parked temporary blocker then caused dozens of futile replans.
+        # Search only for a short, physically traversable escape to the *full*
+        # planning clearance.  The goal and every ordinary route segment still
+        # require the configured 0.20 m static and dynamic planning clearances.
+        # Neither actual static obstacles nor occupied dynamic footprints can
+        # be carved, and a robot inside either one still remains stopped.
+        # A start inside dynamic padding gets a slightly larger search budget,
+        # while the older bounded static-margin escape stays available. Both
+        # are short, physically checked exceptions, not ordinary A* routes.
+        # Body radius ~.037 m; dynamic padding may trap an otherwise safe
+        # start when a hit lies one 5-cm cell away. Preserve a 5-mm buffer
+        # rather than wrongly declaring the robot to occupy the hit cell.
+        # Static-wall escapes keep the more conservative 0.075-m margin.
+        static_margin_escape = static_clear.occupied(*start)
+        safe_radius = 0.075 if static_margin_escape else 0.042
+        physically_free = static_grid.inflated(safe_radius)
+        for observed_row, observed_col in self._active:
+            source_x, source_y = observation_grid.cell_to_world(observed_row, observed_col)
+            sr, sc = static_grid.world_to_cell(source_x, source_y)
+            radius = ceil(safe_radius / static_grid.resolution)
+            for r in range(sr-radius, sr+radius+1):
+                for c in range(sc-radius, sc+radius+1):
+                    if (static_grid.in_bounds(r,c) and
+                            hypot(r-sr,c-sc)*static_grid.resolution <= safe_radius+1e-9):
+                        physically_free.cells[r][c] = static_grid.occupied_value
+
+        if (not static_grid.footprint_clear(*start_xy, safe_radius)
+                or physically_free.occupied(*start)):
+            return planning
+
+        # Cardinal shortest-path search avoids diagonal corner cutting.  We
+        # leave unrelated inflated cells intact, opening only the path from
+        # this particular start to the closest fully-clear cell.  A five-cell
+        # cap keeps escape motion bounded and never creates a global shortcut.
+        from collections import deque
+        max_steps = 5 if static_margin_escape else 12
+        queue = deque([start])
+        parents = {start: None}
+        depths = {start: 0}
+        exit_cell = None
+        while queue:
+            current = queue.popleft()
+            if not planning.occupied(*current):
+                exit_cell = current
+                break
+            if depths[current] >= max_steps:
+                continue
+            for dr, dc in ((0,1),(0,-1),(1,0),(-1,0)):
+                candidate = (current[0]+dr, current[1]+dc)
+                if (candidate in parents or physically_free.occupied(*candidate)
+                        or (not static_margin_escape and static_clear.occupied(*candidate))):
+                    continue
+                parents[candidate] = current
+                depths[candidate] = depths[current]+1
+                queue.append(candidate)
+        if exit_cell is None:
+            return planning
+        cell = exit_cell
+        while cell is not None:
+            cells[cell[0]][cell[1]] = 0
+            cell = parents[cell]
+        return planning
+
+    def active_count(self, time_s: float) -> int:
+        """Return the number of active confirmed temporary cells."""
+        self._expire(float(time_s))
+        return len(self._active)
+
+
+__all__ = ["TemporaryObstacleLayer"]

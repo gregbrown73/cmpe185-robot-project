@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
-from math import ceil, hypot
+from math import ceil, hypot, isfinite
 from pathlib import Path
 
 
@@ -90,6 +90,69 @@ class OccupancyGrid:
 
     def world_occupied(self, x: float, y: float) -> bool:
         return self.occupied(*self.world_to_cell(x, y))
+
+
+    def footprint_clear(self, x: float, y: float, radius_m: float) -> bool:
+        """True only if a circular robot does not intersect any occupied cell.
+
+        Test against cell *rectangles*, not their centers. A robot can occupy
+        a free grid cell yet overlap the neighboring wall. Out-of-map space is
+        treated as occupied. At radius zero this is a center-only check.
+        """
+        if radius_m < 0.0:
+            raise ValueError("Robot radius must be non-negative")
+        if not all(isfinite(v) for v in (x, y, radius_m)):
+            return False
+        if radius_m == 0.0:
+            return not self.world_occupied(x, y)
+
+        r = self.resolution
+        if (
+            x - radius_m < self.origin_x
+            or x + radius_m > self.origin_x + self.width * r
+            or y - radius_m < self.origin_y
+            or y + radius_m > self.origin_y + self.height * r
+        ):
+            return False
+
+        # Only nearby cells can intersect the disk, even when the radius is
+        # considerably larger than the map resolution.
+        min_col = max(0, int((x - radius_m - self.origin_x) // r))
+        max_col = min(self.width - 1, int((x + radius_m - self.origin_x) // r))
+        min_bottom_row = max(0, int((y - radius_m - self.origin_y) // r))
+        max_bottom_row = min(self.height - 1, int((y + radius_m - self.origin_y) // r))
+        for bottom_row in range(min_bottom_row, max_bottom_row + 1):
+            row = self.height - 1 - bottom_row
+            bottom = self.origin_y + bottom_row * r
+            for col in range(min_col, max_col + 1):
+                if not self.occupied(row, col):
+                    continue
+                left = self.origin_x + col * r
+                dx = max(left - x, 0.0, x - (left + r))
+                dy = max(bottom - y, 0.0, y - (bottom + r))
+                if dx * dx + dy * dy < radius_m * radius_m:
+                    return False
+        return True
+
+    def footprint_path_clear(
+        self, start_x: float, start_y: float, end_x: float, end_y: float,
+        radius_m: float,
+    ) -> bool:
+        """Check the swept disk along a short particle/odometry motion."""
+        distance = hypot(end_x - start_x, end_y - start_y)
+        # Sample at <= 1/4 cell; additionally <= 1/2 robot radius so a
+        # narrow grazing collision is not missed between sample positions.
+        step = min(self.resolution / 4.0, max(radius_m / 2.0, 0.005))
+        steps = max(1, ceil(distance / step))
+        for index in range(steps + 1):
+            fraction = index / steps
+            if not self.footprint_clear(
+                start_x + fraction * (end_x - start_x),
+                start_y + fraction * (end_y - start_y),
+                radius_m,
+            ):
+                return False
+        return True
 
     def inflated(self, radius_m: float) -> "OccupancyGrid":
         radius_cells = ceil(radius_m / self.resolution)

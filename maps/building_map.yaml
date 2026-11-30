@@ -9,5 +9,5 @@ unknown_value: -1
 row_order: top_to_bottom
 inflation_radius: 0.20
 coordinate_frame: "x right, y up, theta counterclockwise"
-notes: "The movable red obstacle is intentionally absent from the static map."
+notes: "10-cm MCL map; two small wooden crates at the user-marked locations are statically occupied; the movable red obstacle is intentionally absent."
 
