@@ -63,8 +63,8 @@ the boxes.
 
    During day-to-day iteration, `python3 tools/run_checks.py` runs a faster
    focused selection (39 checks in this release) plus static validation.
-   The full suite contains 199 tests; redundant and obsolete cases were
-   removed without deleting the unique T5/T6/T7 safety scenarios.
+   The current full suite contains 253 tests, including T11 extension and
+   speed/console regressions.
 
 3. Open `worlds/cmpe185_indoor_delivery.wbt` in Webots R2025a. On first load,
    allow Webots network access so it can download the version-pinned official
@@ -81,9 +81,10 @@ the boxes.
    python3 tools/analyze_run.py
    ```
 
-The deterministic controller-in-loop baseline completes 23/23 waypoints in
-about 484.35 s, travels 33.46 m, reaches all four ordered goals, returns
-within 0.074 m of HOME, and keeps at least 0.084 m body clearance. A Webots run
+The latest deterministic controller-in-loop baseline (with max configured
+cruise speed) completes 23/23 waypoints in about 366.62 s, travels 33.44 m,
+reaches all four ordered goals, returns within 0.073 m of HOME, and keeps
+at least 0.083 m body clearance. A Webots run
 may differ slightly because of contact dynamics, but it must complete the same
 route without a collision or permanent emergency turn. See
 `docs/baseline_validation.md` and `reference/expected_baseline_route.png`.
@@ -145,7 +146,7 @@ The supplied Webots R2025a e-puck2 model uses:
 - calibrated effective track width for odometry/control: `0.05691 m`
 - collision-body radius: `0.037 m`
 - command limit: `6.28 rad/s` (below the model's motor limit)
-- baseline cruise speed: `0.09 m/s`
+- current configured cruise speed: `0.1256 m/s` (6.28 rad/s x 0.02 m wheel radius)
 
 Both encoder odometry and inverse kinematics use the same effective track
 width. The calibrated effective value accounts for the Webots contact model during
@@ -250,3 +251,124 @@ See [`docs/T5_T7_FINE_PLANNING_MAP.md`](docs/T5_T7_FINE_PLANNING_MAP.md).
 For a quick T6/T7 regression with the movable blocker in the middle and no
 long preceding deliveries, see [docs/T5_T6_T7_HOME_LEG_TARGETED_TEST.md](docs/T5_T6_T7_HOME_LEG_TARGETED_TEST.md).
 The normal world still runs the full A -> B -> C -> HOME sequence.
+
+
+### Maximum-drive-speed setting and required comparison methods
+
+Both main MCL/A* navigation and the SLAM extension now request the e-puck
+configured maximum **straight** speed of 0.1256 m/s. Motor acceleration is
+6 rad/s^2 to support braking; tight passages, turning, and emergency safety
+are still speed-limited. Repeated routine route-plan console messages are
+rate-limited while all CSV events remain intact. Do not treat old runs
+using 0.09/0.065 m/s as equal-speed T10 comparisons. See
+`docs/T11_MAX_DRIVE_SPEED_AND_COMPARISON.md` for settings and results.
+
+**Required 40-trial comparison:** supplied encoder-odometry/23-waypoint
+`odometry_baseline` vs. `full_student_method` (MCL + A* + avoidance), across
+all four scenarios. Occupancy mapping OR full SLAM satisfies the optional
+T11 extension; show these in a separate demonstration/analysis, not as a
+replacement for the required two-method matrix.
+
+## T9-T11 extensions: occupancy-grid mapping and learned-map SLAM
+
+**Start here:** `docs/T9_T10_T11_IMPLEMENTATION.md` and
+`task_implementation.md` explain the new modes, separate popup, required
+T9/T10 tests, run artifacts and remaining Webots validation. The assignment
+PDF under `docs/` remains the primary specification.
+
+The interactive default is now `mapping.mode=slam`: opening the Webots world and
+pressing **Play** starts learned-map SLAM with the independent occupancy popup.
+The world can still be opened normally by double-clicking its `.wbt` file;
+the popup starts with the robot controller, not while Webots is paused.
+The experiment runner explicitly chooses `slam` or `off` for each trial and
+suppresses the popup, so the default does **not** alter T10 comparisons.
+
+Set `mapping.mode` in `config/project_config.json` to `off` (original main system),
+`occupancy_mapping` (MCL + standalone learned-map popup), or `slam` (known
+HOME pose, unknown occupancy, map-corrected odometry, and frontier + A*
+navigation to A -> B -> C -> HOME without a reference static map). Both
+mapping modes use **one shared standalone Tk popup**, not the existing MCL
+Display; there is no extra window when the extension is off. `slam` explicitly
+excludes the kidnapped scenario. Simulation truth never enters the controller.
+
+```cmd
+py tools\run_checks.py --full --baseline
+py tools\run_task10_matrix.py
+```
+
+The T10 command above only previews the matched 40-trial matrix and does
+**not** collect data. T10 experiment runs were deliberately deferred to T12.
+See the detailed document for `--execute`, Webots path, live checks, offline
+map evaluation, and post-run diagnostics. Full-building SLAM mission
+completion must be verified in Webots before being reported as proven.
+
+
+### Interactive learned-map demos (Windows, Webots Fast mode)
+
+From the project root, close existing Webots instances, then run one:
+
+```cmd
+py tools\launch_mapping_demo.py                 # default: SLAM + popup
+py tools\launch_mapping_demo.py --mode off
+py tools\launch_mapping_demo.py --mode occupancy_mapping
+py tools\launch_mapping_demo.py --mode slam
+```
+
+Press Play in Webots. An independent, resizable learned-map window opens
+when the controller starts; resizing it automatically fits the entire map.
+The original MCL/static-map display is unchanged. The launch helper avoids
+Windows CMD's trailing-space `set VAR=... &&` issue. Fast mode is limited by
+host CPU/GPU performance, so it may still report < 1x. To reduce rendering
+load at the cost of hiding Webots' 3D scene, append `--no-rendering`; the
+independent Tk map window remains enabled. For details see
+`docs/T9_T10_T11_IMPLEMENTATION.md`.
+
+### T11 mapping extensions (interactive demo)
+
+Run `py tools\launch_mapping_demo.py --mode occupancy_mapping` to view a
+**single** independent popup showing the supplied static walls behind
+LiDAR-confirmed *unexpected obstacle* occupancy in red, with the active
+A* route in blue and the dotted connector to the next route target. Unlike the default
+T7 temporary layer, these confirmed cells **persist** when not visible and
+are cleared only after repeated LiDAR free-space observations pass beyond them. A* in
+this mode uses the provided known walls + the persistent dynamic layer.
+MCL still localizes against the provided map. The independent unknown-start
+LiDAR map continues to be exported under `results/run_.../mapping/` for T11.
+
+Run `py tools\launch_mapping_demo.py --mode slam` to show newly learned walls
+(black), unknown (gray), free (white), and detectable temporal obstacle
+changes (red). SLAM starts with known HOME coordinates/heading and mission
+A/B/C/HOME points but **never loads the static occupancy map**. The original
+Webots student Display shows the usual static-map backdrop for visual
+comparison in SLAM mode; the independent popup shows learned geometry plus the actual A*
+route (blue) and dotted robot-to-next-target connector. The student SLAM
+Display shows the original static building backdrop for **visual comparison
+only**, not for SLAM planning; SLAM has no MCL particles.
+
+`mapping.mode=off` preserves the original static-map MCL+A* navigation and
+5-second T7 obstacle TTL. No learned-map data feeds its planner. The T9/T10
+runner deliberately sets this mode for method comparisons. One live Webots SLAM run completed all four goals, while a different run
+showed serious pose drift; reliability still needs repeated validation. See
+`docs/T11_DYNAMIC_MEMORY_AND_SLAM_FRONTIER_FIX.md` for details and caveats.
+
+
+
+## Seeded T9/T10 automated comparisons
+
+See [`docs/T9_T10_SEEDED_AUTORUN.md`](docs/T9_T10_SEEDED_AUTORUN.md) for
+Windows commands, exact seed variations, automatic timeout/stall exits,
+resuming, and result interpretation. The mandatory dataset is 40 trials
+(odometry baseline vs MCL+A*). The only extra comparison method is **SLAM**,
+with 10 nominal/blocked-route trials; no occupancy-mapping method is included.
+
+```cmd
+py tools\run_task10_matrix.py --quick --execute  # smoke: auto-stop after A and B, not C/HOME
+py tools\run_task10_matrix.py --include-slam --execute
+```
+
+
+### T10: first-SLAM behavior restoration and unattended experiments
+
+See `docs/T10_FIRST_SLAM_BEHAVIOR_RESTORE.md` for selective MCL/A* rollback,
+longer uncertain-start smoke validation, and the **50-trial no-rendering**
+command (`py tools\run_task10_matrix.py --include-slam --execute`).

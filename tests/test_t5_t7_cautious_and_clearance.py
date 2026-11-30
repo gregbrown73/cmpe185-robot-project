@@ -171,7 +171,8 @@ class CautiousRuntimeTests(unittest.TestCase):
             spec.loader.exec_module(module)
         with tempfile.TemporaryDirectory() as folder:
             run=Path(folder)/'run';run.mkdir()
-            with patch.object(FakeRobot,'step',long_run_step), \
+            with patch.dict('os.environ', {'CMPE185_MAPPING_MODE': 'off'}), \
+                 patch.object(FakeRobot,'step',long_run_step), \
                  patch.object(module,'create_run_directory',return_value=run), \
                  patch.object(module,'StudentLocalizer',SyntheticRecovery), \
                  patch.object(module,'Robot',FakeRobot), \

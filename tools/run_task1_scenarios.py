@@ -63,6 +63,15 @@ def find_webots(explicit: str | None) -> Path | None:
         if found:
             candidates.append(Path(found))
 
+    # Standard Windows Webots installer location; do not require users to
+    # add Webots to PATH or type their Windows username into every command.
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Webots" / "msys64" /
+                          "mingw64" / "bin" / "webots.exe")
+    candidates.append(Path.home() / "AppData" / "Local" / "Programs" /
+                      "Webots" / "msys64" / "mingw64" / "bin" / "webots.exe")
+
     webots_home = os.environ.get("WEBOTS_HOME")
     if webots_home:
         home = Path(webots_home)

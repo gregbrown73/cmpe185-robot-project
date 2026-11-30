@@ -14,8 +14,8 @@
     "effective_track_width_m": 0.05691,
     "body_radius_m": 0.037,
     "max_wheel_speed_rad_s": 6.28,
-    "motor_acceleration_rad_s2": 3.0,
-    "cruise_speed_m_s": 0.09
+    "motor_acceleration_rad_s2": 6.0,
+    "cruise_speed_m_s": 0.1256
   },
   "controller": {
     "waypoint_tolerance_m": 0.075,
@@ -35,7 +35,7 @@
     "escape_forward_steps": 18,
     "maximum_recoveries_per_waypoint": 2,
     "localization_recovery_turn_speed_rad_s": 0.35,
-    "localization_recovery_forward_speed_m_s": 0.045,
+    "localization_recovery_forward_speed_m_s": 0.1256,
     "localization_recovery_translation_steps": 120,
     "localization_recovery_translation_bursts": 2,
     "localization_recovery_max_cycles": 12,
@@ -44,7 +44,7 @@
     "localization_active_lookahead_steps": 3,
     "localization_active_minimum_gain": 0.015,
     "localization_active_prediction_beams": 24,
-    "localization_active_max_actions": 24,
+    "localization_active_max_actions": 48,
     "recovery_sensing_steps": 90,
     "display_update_steps": 4,
     "telemetry_period_steps": 1,
@@ -60,15 +60,17 @@
     "localization_cautious_min_translation_m": 0.65,
     "localization_cautious_stable_views": 6,
     "narrow_passage_static_clearance_m": 0.1,
-    "narrow_passage_minimum_saving_m": 0.6,
+    "narrow_passage_minimum_saving_m": 0.2,
     "localization_cautious_extra_recovery_actions": 8,
     "localization_cautious_rearm_distance_m": 0.5,
-    "narrow_passage_max_speed_m_s": 0.055
+    "narrow_passage_max_speed_m_s": 0.055,
+    "student_goal_acceptance_tolerance_m": 0.1,
+    "student_rotate_exit_heading_error_rad": 0.12
   },
   "localization": {
     "mode": "mcl",
     "initialization_mode": "nominal",
-    "particle_count_recommendation": 300,
+    "particle_count_recommendation": 200,
     "initial_position_std_m": 0.45,
     "initial_heading_std_rad": 0.5,
     "motion_distance_noise_fraction": 0.05,
@@ -78,13 +80,13 @@
     "recovery_measurement_threshold": 0.7,
     "lost_measurement_updates": 3,
     "recovery_reinjection_fraction": 0.25,
-    "maximum_lidar_beams": 60,
+    "maximum_lidar_beams": 40,
     "measurement_sigma_m": 0.12,
     "measurement_outlier_weight": 0.05,
     "lidar_min_range_m": 0.05,
     "lidar_max_range_m": 4.0,
     "debug_log_enabled": true,
-    "recovery_global_refresh_enabled": false
+    "recovery_global_refresh_enabled": true
   },
   "map": {
     "metadata_file": "maps/building_map.yaml",
@@ -105,6 +107,25 @@
     "log_every_steps": 2
   },
   "mapping": {
-    "mode": "off"
+    "mode": "slam",
+    "bounds_m": [
+      -4.0,
+      -3.0,
+      4.0,
+      3.0
+    ],
+    "resolution_m": 0.05,
+    "popup_enabled": true,
+    "update_every_steps": 5,
+    "correct_every_steps": 10,
+    "max_update_beams": 120,
+    "min_mcl_confidence": 0.65,
+    "export_interval_s": 30.0,
+    "slam_clearance_m": 0.12,
+    "slam_max_speed_m_s": 0.1256,
+    "occupancy_update_every_steps": 10,
+    "occupancy_max_update_beams": 90,
+    "popup_refresh_interval_s": 1.5,
+    "persistent_obstacle_confirmation_count": 2
   }
 }

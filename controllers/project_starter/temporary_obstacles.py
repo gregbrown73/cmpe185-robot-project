@@ -391,6 +391,33 @@ class TemporaryObstacleLayer:
             cell = parents[cell]
         return planning
 
+    def active_world_points(self, time_s: float) -> list[tuple[float, float]]:
+        """Confirmed, non-expired LiDAR obstacle *surfaces* in world meters.
+
+        Read-only snapshot for the mapping popup. Coordinates come only from
+        the robot's trusted localization and the T7 observation grid. Neither
+        planning clearance nor Supervisor truth is added to these points.
+        """
+        self._expire(float(time_s))
+        if self._observation_grid is None:
+            return []
+        return [self._observation_grid.cell_to_world(row, col)
+                for row, col in sorted(self._active)]
+
+    def pending_world_points(self, time_s: float) -> list[tuple[float, float]]:
+        """Early candidate hits for *display only*; not trusted for planning.
+
+        A cell is shown after the first discrepant LiDAR observation, while
+        only fully confirmed cells can enter the A* occupancy overlay.
+        """
+        if self._observation_grid is None:
+            return []
+        now = float(time_s)
+        return [self._observation_grid.cell_to_world(row, col)
+                for (row, col), pending in sorted(self._pending.items())
+                if (row, col) not in self._active
+                and now - pending.last_seen_s <= self.ttl_s]
+
     def active_count(self, time_s: float) -> int:
         """Return the number of active confirmed temporary cells."""
         self._expire(float(time_s))
@@ -398,3 +425,19 @@ class TemporaryObstacleLayer:
 
 
 __all__ = ["TemporaryObstacleLayer"]
+
+
+class PersistentObstacleLayer(TemporaryObstacleLayer):
+    """Evidence-cleared occupancy for the T11 known-map extension.
+
+    In contrast to the short-lived T7 layer, confirmed cells remain occupied
+    until subsequent LiDAR rays pass beyond them on three separate scans.
+    Cells hidden from view remain occupied; we cannot infer they moved.
+    The detector still excludes geometry already in the known static map.
+    """
+
+    def _expire(self, time_s: float) -> bool:
+        # Retain confirmed cells in occupancy_mapping mode. Pending votes
+        # still age out in observe(); only positive clear evidence removes
+        # occupied cells and advances the planner version.
+        return False

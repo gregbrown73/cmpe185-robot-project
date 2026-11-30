@@ -7,6 +7,7 @@ all unique unit and integration regression cases under tests/.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,9 @@ def main() -> int:
     parser.add_argument("--baseline", action="store_true", help="also run deterministic mission in a temporary folder")
     args = parser.parse_args()
 
+    # Offline unit tests use mock Webots controllers; never start real GUI
+    # processes during regression checks even if interactive mapping is on.
+    os.environ['CMPE185_MAPPING_WINDOW'] = '0'
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(TESTS))
     loader = unittest.TestLoader()

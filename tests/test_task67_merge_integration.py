@@ -159,6 +159,7 @@ class ModeWiringSmokeTests(unittest.TestCase):
             spec.loader.exec_module(module)
         return module
 
+    @patch.dict('os.environ', {'CMPE185_MAPPING_MODE': 'off'})
     def test_loss_suspends_navigation_and_recovery_replans(self):
         module = self.load_controller()
         with tempfile.TemporaryDirectory() as tmp:
@@ -179,6 +180,7 @@ class ModeWiringSmokeTests(unittest.TestCase):
             self.assertIn('LOCALIZATION_RECOVERED', [row['event_details'] for row in rows])
             self.assertEqual(int(rows[-1]['route_version']), 2)
 
+    @patch.dict('os.environ', {'CMPE185_MAPPING_MODE': 'off'})
     def test_full_mcl_only_and_odometry_baseline_run_one_session(self):
         module = self.load_controller()
         original_load = module.load_json

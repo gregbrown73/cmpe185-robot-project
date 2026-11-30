@@ -65,6 +65,9 @@ class StudentLocalizer:
     # Cautious low-speed A* remains available before confirmed TRACKING.
     RECOVERY_RESOLVE_TRANSLATION_M = 0.18
     RECOVERY_RESOLVE_OBSERVATIONS = 3
+    # Global (unknown) starts need multi-view spatial evidence before TRACKING.
+    GLOBAL_START_RESOLVE_TRANSLATION_M = 0.65
+    GLOBAL_START_RESOLVE_OBSERVATIONS = 15
     KIDNAPPED_RESOLVE_TRANSLATION_M = 0.65
     KIDNAPPED_RESOLVE_OBSERVATIONS = 15
     RECOVERY_RESOLVE_TOP_PROBABILITY = 0.80
@@ -87,6 +90,14 @@ class StudentLocalizer:
     RECOVERY_REFRESH_MIN_OBSERVATIONS = 18
     RECOVERY_REFRESH_MAX_EVENTS = 2
     RECOVERY_REFRESH_MAX_NEW_MODES = 4
+    # Do not throw away the entire global-start belief when a sub-cell
+    # encoder increment grazes a discretized wall boundary. The real e-puck
+    # can be slightly closer to a wall than the map's cell-centre footprint
+    # model permits. This is NOT permission to pass through an occupied cell:
+    # the old modes remain at their last valid locations and the budget is
+    # bounded by the accumulated unmodelled translation.
+    RECOVERY_BOUNDARY_HOLD_MAX_STEP_M = 0.02
+    RECOVERY_BOUNDARY_HOLD_TOTAL_M = 0.08
 
     def __init__(
         self,
@@ -190,12 +201,14 @@ class StudentLocalizer:
         self._bad_measurement_count = 0
         self._recovery_active = False
         self._recovery_started_from_loss = False
+        self._initialization_mode = "nominal"  # also safe for pre-initialize diagnostics
         self._recovery_ambiguous = False
         self._global_initialization_pending = global_pending
         self._recovery_finishing = False
         self._recovery_translation_m = 0.0
         self._recovery_translation_since_evidence_m = 0.0
         self._recovery_observation_count = 0
+        self._recovery_boundary_hold_distance_m = 0.0
         self._recovery_refresh_count = 0
         self._recovery_refresh_new_modes = 0
         self._recovery_last_refresh_translation_m = 0.0
@@ -255,6 +268,7 @@ class StudentLocalizer:
                 "initialization_mode must be 'nominal' or 'global_free_space'"
             )
 
+        self._initialization_mode = initialization_mode
         self._raw_grid = occupancy_grid
         self._wall_rejected_total = 0
         self._wall_rejected_particles_step = 0
@@ -286,6 +300,9 @@ class StudentLocalizer:
         self._reset_runtime_state(
             global_pending=initialization_mode == "global_free_space"
         )
+        # The transient reset must not erase the actual initialization prior.
+        # Keep the recorded global-start flag authoritative for recovery gates.
+        self._initialization_mode = initialization_mode
         self._refresh_diagnostics(advance_state=False)
         self._particle_estimate = self._weighted_pose(self.particles)
 
@@ -387,6 +404,62 @@ class StudentLocalizer:
         return self._particle_measurement(
             particle, scan_points_robot, occupancy_grid
         )[0]
+
+    def _recovery_measurement(self, particle, scan_points_robot, occupancy_grid):
+        """Score observed hits AND free space for global pose hypotheses.
+
+        Endpoint-only likelihood is unable to reject an incorrect mirror pose
+        that predicts an extra crate *before* the observed LiDAR endpoint.
+        Real hits are measured in the robot FLU frame; checking the free ray
+        against the supplied occupancy map is ordinary LiDAR map matching,
+        not Supervisor-based localization or a map-specific waypoint rule.
+
+        Keep this more expensive ray test on the limited global hypotheses,
+        rather than adding it to every normal MCL particle at every step.
+        """
+        score, log_likelihood = self._particle_measurement(
+            particle, scan_points_robot, occupancy_grid
+        )
+        if occupancy_grid is None or not scan_points_robot:
+            return score, log_likelihood
+        if not occupancy_grid.footprint_clear(
+            particle.x, particle.y, self.robot_radius_m
+        ):
+            return score, log_likelihood
+
+        ray_step = min(0.075, 0.75 * occupancy_grid.resolution)
+        # Ignore the final ~2 cells near a measured hit to tolerate map
+        # discretization, LiDAR range noise and small sensor offsets.
+        endpoint_margin = max(0.22, 2.2 * occupancy_grid.resolution)
+        contradictory_rays = 0
+        c = cos(particle.theta)
+        s = sin(particle.theta)
+        for forward, left in scan_points_robot:
+            observed_distance = hypot(forward, left)
+            free_length = observed_distance - endpoint_margin
+            if free_length <= 0.25:
+                continue
+            world_dx = (c * forward - s * left) / observed_distance
+            world_dy = (s * forward + c * left) / observed_distance
+            distance = 0.20
+            while distance < free_length:
+                if occupancy_grid.world_occupied(
+                    particle.x + distance * world_dx,
+                    particle.y + distance * world_dy,
+                ):
+                    contradictory_rays += 1
+                    break
+                distance += ray_step
+
+        if contradictory_rays:
+            # Outlier-tolerant evidence: unknown movable blockers can create
+            # *shorter* returns, but cannot explain rays passing through a
+            # static crate/wall predicted by an incorrect global pose.
+            penalty = 0.15
+            fraction = contradictory_rays / len(scan_points_robot)
+            score *= 1.0 - (1.0 - penalty) * fraction
+            log_likelihood += contradictory_rays * log(penalty)
+        return score, log_likelihood
 
     def _apply_measurement_update(self, selected_scan, occupancy_grid) -> None:
         scores = []
@@ -589,18 +662,51 @@ class StudentLocalizer:
                         refined.append((score, particle))
 
         ranked = sorted(refined or coarse, key=lambda item: item[0], reverse=True)
-        selected: list[tuple[float, Particle]] = []
+        # Keep geographically distinct candidates before applying the more
+        # expensive free-ray check. Otherwise endpoint ties can promote a
+        # mirror pose that predicts a visible but unobserved wooden crate.
+        shortlist: list[tuple[float, Particle]] = []
         for score, particle in ranked:
-            distinct = all(
+            if all(
                 hypot(particle.x - other.x, particle.y - other.y) >= 0.40
                 or abs(wrap_angle(particle.theta - other.theta)) >= 0.40
-                for _, other in selected
-            )
-            if distinct:
-                selected.append((score, particle))
-                if len(selected) >= maximum_candidates:
+                for _, other in shortlist
+            ):
+                shortlist.append((score, particle))
+                if len(shortlist) >= 3 * maximum_candidates:
                     break
-        return selected
+        rescored = []
+        # Resolve the coarse grid/heading quantization *before* comparing
+        # hypotheses. Otherwise a genuine pose can lose simply because the
+        # candidate heading lies ~0.1 rad between sampling bins.
+        for _, source in shortlist:
+            best_endpoint_score = -1.0
+            best_particle = source
+            for dx in (-half_cell, 0.0, half_cell):
+                for dy in (-half_cell, 0.0, half_cell):
+                    for dtheta in (-pi / 32.0, 0.0, pi / 32.0):
+                        proposal = Particle(
+                            source.x + dx,
+                            source.y + dy,
+                            wrap_angle(source.theta + dtheta),
+                            0.0,
+                        )
+                        if not occupancy_grid.footprint_clear(
+                            proposal.x, proposal.y, self.robot_radius_m
+                        ):
+                            continue
+                        endpoint_score = self._particle_measurement_score(
+                            proposal, scan_points_robot, occupancy_grid
+                        )
+                        if endpoint_score > best_endpoint_score:
+                            best_endpoint_score = endpoint_score
+                            best_particle = proposal
+            score, _ = self._recovery_measurement(
+                best_particle, scan_points_robot, occupancy_grid
+            )
+            rescored.append((score, best_particle))
+        rescored.sort(key=lambda item: item[0], reverse=True)
+        return rescored[:maximum_candidates]
 
     def _sample_near_candidate(self, candidate, free_grid) -> Particle:
         position_std = max(0.04, 0.75 * free_grid.resolution)
@@ -741,6 +847,7 @@ class StudentLocalizer:
         self._recovery_translation_m = 0.0
         self._recovery_translation_since_evidence_m = 0.0
         self._recovery_observation_count = 0
+        self._recovery_boundary_hold_distance_m = 0.0
         self._recovery_refresh_count = 0
         self._recovery_refresh_new_modes = 0
         self._recovery_last_refresh_translation_m = 0.0
@@ -783,7 +890,7 @@ class StudentLocalizer:
             1.0, self.RECOVERY_EFFECTIVE_BEAMS_PER_VIEW / len(selected_scan)
         )
         for hypothesis in self._recovery_hypotheses:
-            score, log_likelihood = self._particle_measurement(
+            score, log_likelihood = self._recovery_measurement(
                 Particle(
                     hypothesis.pose.x,
                     hypothesis.pose.y,
@@ -863,15 +970,21 @@ class StudentLocalizer:
         # The gate is intentionally stricter only for loss-triggered recovery.
         # The false-TRACKING regression entered this block after 0.215 m and
         # 6 views, then threw away a correct, geographically distant mode.
+        # Initial global localization has no trusted prior pose. Treat it
+        # like kidnapped recovery for the minimum *evidence* requirement,
+        # while still allowing unconfirmed cautious information gathering.
+        global_uncertain = self._initialization_mode == "global_free_space"
         min_translation = (
             self.KIDNAPPED_RESOLVE_TRANSLATION_M
             if self._recovery_started_from_loss
-            else self.RECOVERY_RESOLVE_TRANSLATION_M
+            else (self.GLOBAL_START_RESOLVE_TRANSLATION_M
+                  if global_uncertain else self.RECOVERY_RESOLVE_TRANSLATION_M)
         )
         min_views = (
             self.KIDNAPPED_RESOLVE_OBSERVATIONS
             if self._recovery_started_from_loss
-            else self.RECOVERY_RESOLVE_OBSERVATIONS
+            else (self.GLOBAL_START_RESOLVE_OBSERVATIONS
+                  if global_uncertain else self.RECOVERY_RESOLVE_OBSERVATIONS)
         )
         resolved = (
             self._recovery_translation_m >= min_translation
@@ -1000,10 +1113,34 @@ class StudentLocalizer:
                 self._record_rejected_position(proposal.x, proposal.y)
         if self._wall_rejected_modes_step:
             self._wall_rejected_total += self._wall_rejected_modes_step
-            self._recovery_hypotheses = valid_modes
-            # Reflect mode elimination immediately, not only after the next
-            # translated sensing view (which may never arrive).
-            self._rebuild_recovery_particles(occupancy_grid)
+            # The seed-4 Webots trace at t=103.648 s lost *both* formerly
+            # accurate mirrored hypotheses in one ~1 mm drive increment:
+            # each path's swept footprint touched a 5/10 cm grid boundary.
+            # Replacing them with an unrelated global hypothesis turned a
+            # 4 cm pose error into ~3 m. For a tiny, bounded contact with the
+            # discrete boundary, keep the last valid poses instead of falsely
+            # interpreting this as kidnapping. No mode is moved into a wall.
+            can_hold_boundary = (
+                not valid_modes
+                and abs(float(delta_motion[0])) <= self.RECOVERY_BOUNDARY_HOLD_MAX_STEP_M
+                and self._recovery_boundary_hold_distance_m + abs(float(delta_motion[0]))
+                    <= self.RECOVERY_BOUNDARY_HOLD_TOTAL_M
+                and all(occupancy_grid.footprint_clear(
+                    mode.pose.x, mode.pose.y, self.robot_radius_m
+                ) for mode in self._recovery_hypotheses)
+            )
+            if can_hold_boundary:
+                self._recovery_boundary_hold_distance_m += abs(float(delta_motion[0]))
+                # Keep previous map-valid poses; continue collecting scan
+                # evidence without silently transporting them through a wall.
+            else:
+                self._recovery_boundary_hold_distance_m = 0.0
+                self._recovery_hypotheses = valid_modes
+                # Elimination is real when motion is larger or prior poses
+                # are already invalid; use the existing global search then.
+                self._rebuild_recovery_particles(occupancy_grid)
+        else:
+            self._recovery_boundary_hold_distance_m = 0.0
         if not self._recovery_hypotheses:
             # All map-relative poses became physically impossible. Start a
             # new search from the current LiDAR scan; do not trust the old one.
@@ -1330,6 +1467,14 @@ class StudentLocalizer:
                 "recovery_observation_count": self._recovery_observation_count,
                 "recovery_global_refresh_count": self._recovery_refresh_count,
                 "recovery_global_new_modes": self._recovery_refresh_new_modes,
+                "recovery_started_from_loss": self._recovery_started_from_loss,
+                "recovery_initial_global_start": self._initialization_mode == "global_free_space",
+                # Use exactly the recovery-mode posterior exposed to MCL logs.
+                # Without this field the provisional handoff reads 0.0 even
+                # while the actual dominant hypothesis has probability 1.0.
+                "top_hypothesis_probability": max(
+                    self._recovery_probabilities(), default=0.0
+                ),
                 "recovery_active": self._recovery_active,
                 "recovery_ambiguous": self._recovery_ambiguous,
                 "wall_rejected_particles_step": self._wall_rejected_particles_step,

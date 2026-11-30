@@ -183,6 +183,9 @@ class DisplayVisualizer:
             self.display.drawText("route: none", 8, 26)
         self.display.drawText(f"control: {controller_state}", 8, 44)
         self.display.drawText(f"safety: {safety_state}", 8, 62)
+        if mode == "slam":
+            # Unlike MCL, scan-matching SLAM has no particle cloud.
+            self.display.drawText("SLAM: scan matching; particles n/a", 8, 80)
         if mode == "mcl":
             label = "CAUTIOUS (unconfirmed)" if cautious_navigation else localization_state
             conf = "?" if confidence is None else f"{confidence:.2f}"

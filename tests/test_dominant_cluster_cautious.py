@@ -22,7 +22,7 @@ class DominantClusterTests(unittest.TestCase):
         localizer._recovery_active = True
         localizer._recovery_hypotheses = [
             RecoveryHypothesis(Pose2D(0.0, 0.0, 0.0), math.log(.998), .99),
-            RecoveryHypothesis(Pose2D(4.0, 0.0, math.pi), math.log(.002), .989),
+            RecoveryHypothesis(Pose2D(4.0, 0.0, math.pi), math.log(.002), .92),
         ]
         localizer.particles = [
             Particle(.070 * math.sin(i*.19), .068*math.cos(i*.13),

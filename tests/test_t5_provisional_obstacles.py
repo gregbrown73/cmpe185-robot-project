@@ -66,7 +66,31 @@ class CautiousGateMotionTests(unittest.TestCase):
         self.assertTrue(gate.update('LOCALIZING', diagnostics(measurement_score=.69),
                                     hypotheses(), odometry_pose=Pose2D(0,0,0),
                                     mapped_occlusion=True))
-        self.assertFalse(gate.update('LOCALIZING', diagnostics(measurement_score=.55),
+        # In the failed live uncertain-start run, score fell to ~0.648
+        # beside the red blocker. That must not instantly cancel a stable,
+        # already-running cautious route while the blocker is confirmed.
+        self.assertTrue(gate.update('LOCALIZING', diagnostics(measurement_score=.648),
+                                    hypotheses(), odometry_pose=Pose2D(0,0,0),
+                                    mapped_occlusion=True))
+        # Seed 3 had score 0.588 with one dominant, compact hypothesis,
+        # while LiDAR was seeing the middle blocker. Do not demote yet.
+        self.assertTrue(gate.update('LOCALIZING', diagnostics(measurement_score=.588),
+                                    hypotheses(), odometry_pose=Pose2D(0,0,0),
+                                    mapped_occlusion=True))
+        # A genuinely poor scan still revokes the provisional permission.
+        self.assertFalse(gate.update('LOCALIZING', diagnostics(measurement_score=.54),
+                                     hypotheses(), odometry_pose=Pose2D(0,0,0),
+                                     mapped_occlusion=True))
+
+    def test_drop_without_confirmed_occlusion_demotes_and_does_not_promote(self):
+        gate = self.make_gate()
+        self.assertTrue(gate.update('LOCALIZING', diagnostics(), hypotheses(),
+                                    odometry_pose=Pose2D(0,0,0)))
+        self.assertFalse(gate.update('LOCALIZING', diagnostics(measurement_score=.648),
+                                     hypotheses(), odometry_pose=Pose2D(0,0,0),
+                                     mapped_occlusion=False))
+        self.assertEqual(gate.transition, 'demoted')
+        self.assertFalse(gate.update('LOCALIZING', diagnostics(measurement_score=.648),
                                      hypotheses(), odometry_pose=Pose2D(0,0,0),
                                      mapped_occlusion=True))
 

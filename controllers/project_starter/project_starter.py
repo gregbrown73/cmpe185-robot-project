@@ -16,11 +16,18 @@ from pathlib import Path
 from controller import Robot
 
 from active_exploration import ActiveExplorationPlanner, ActiveLocalizationRecoveryMotion
-from cautious_navigation import CautiousNavigationGate
+from cautious_navigation import (
+    CautiousNavigationGate, ExhaustedRouteGoalHandoff,
+    advance_intermediate_goal_if_ready, provisional_goal_blockers,
+    student_goal_tolerance,
+    occlusion_adjusted_lidar_score,
+)
 from coordinate_frames import lidar_point_to_robot_xy
 from experiment_logging import StudentRunLogger
 from localization import StudentLocalizer, select_localization_pose
 from mcl_debug import MCLDebugLogger
+from mapping import StudentMapper
+from map_popup import MapPopupPublisher
 from navigation import (
     LocalizationRecoveryMotion,
     SafetyLayer,
@@ -30,9 +37,10 @@ from navigation import (
 from occupancy_grid import OccupancyGrid
 from odometry import DifferentialDriveOdometry
 from run_storage import create_run_directory
-from route_manager import RouteManager
-from temporary_obstacles import TemporaryObstacleLayer
+from route_manager import RouteManager, BlockedRouteRetryPacer
+from temporary_obstacles import TemporaryObstacleLayer, PersistentObstacleLayer
 from planning_debug import write_failed_plan_snapshot
+from console_output import ConsoleRateLimiter
 from planning import (
     SUCCESS,
     plan_world_path,
@@ -122,6 +130,21 @@ def plan_adaptive_route(
     return selected
 
 
+def normalized_mapping_mode(config: dict) -> str:
+    """Validate/normalize mapping mode, including Windows CMD env whitespace.
+
+    For example ``set CMPE185_MAPPING_MODE=slam && ...`` can put a trailing
+    space into the environment value. The popup/SLAM choice must not depend
+    on that formatting accident.
+    """
+    raw = config.get("mapping", {}).get("mode", "off")
+    mode = str(raw).strip().lower()
+    if mode not in {"off", "occupancy_mapping", "slam"}:
+        raise ValueError("mapping.mode must be 'off', 'occupancy_mapping', or 'slam'")
+    config.setdefault("mapping", {})["mode"] = mode
+    return mode
+
+
 def select_experiment_modes(config: dict) -> tuple[str, str, str, str]:
     """Resolve the fixed Task 8 experiment, localization, planning, and avoidance modes."""
     # TASK 8: Keep one explicit mode table so baseline and student runs cannot
@@ -152,15 +175,45 @@ def select_experiment_modes(config: dict) -> tuple[str, str, str, str]:
         "full_student_method": ("mcl", "astar", "student_avoidance"),
     }
     localization_mode, planning_mode, avoidance_mode = selection[experiment_method]
-    mapping_mode = config.get("mapping", {}).get("mode", "off")
-    if mapping_mode not in {"off", "occupancy_mapping"}:
-        raise ValueError("mapping.mode must be 'off' or 'occupancy_mapping'")
+    normalized_mapping_mode(config)
     return experiment_method, localization_mode, planning_mode, avoidance_mode
 
 
 def main() -> None:
     config = load_json(PROJECT_ROOT / "config" / "project_config.json")
+    # Trial configuration is passed through the process environment; never
+    # modify a shared file while simultaneous Webots sessions are starting.
+    if os.environ.get("CMPE185_EXPERIMENT_METHOD"):
+        config.setdefault("experiment", {})["method"] = os.environ["CMPE185_EXPERIMENT_METHOD"]
+    if os.environ.get("CMPE185_RANDOM_SEED"):
+        config.setdefault("experiment", {})["random_seed"] = int(os.environ["CMPE185_RANDOM_SEED"])
+    if os.environ.get("CMPE185_TRIAL_NUMBER"):
+        config.setdefault("experiment", {})["trial_number"] = int(os.environ["CMPE185_TRIAL_NUMBER"])
+    if os.environ.get("CMPE185_AUTO_SCENARIO"):
+        config.setdefault("experiment", {})["scenario_name"] = os.environ["CMPE185_AUTO_SCENARIO"]
+    if os.environ.get("CMPE185_MAPPING_MODE"):
+        config.setdefault("mapping", {})["mode"] = os.environ["CMPE185_MAPPING_MODE"]
+    selected_mapping_mode = normalized_mapping_mode(config)
     waypoints_data = load_json(PROJECT_ROOT / "maps" / "waypoints.json")
+    # Crucial map isolation: when SLAM is on, do not even LOAD the supplied
+    # static occupancy map or instantiate the pre-mapped MCL controller.
+    if selected_mapping_mode == "slam":
+        from slam_runtime import run_slam_mission
+        # A full SLAM run may know only its HOME anchor and delivery
+        # destinations. Do not even pass the provided 23-point baseline
+        # route (which could implicitly encode hidden walls) to SLAM.
+        goals_only = {
+            "home": {
+                "name": "HOME",
+                "position": list(waypoints_data["home"]["position"]),
+            },
+            "delivery_goals": [
+                {"name": goal["name"], "position": list(goal["position"])}
+                for goal in waypoints_data["delivery_goals"]
+            ],
+        }
+        run_slam_mission(config, goals_only, PROJECT_ROOT, Robot)
+        return
     grid = OccupancyGrid.from_files(PROJECT_ROOT / "maps" / "building_map.yaml")
     fine_grid = OccupancyGrid.from_files(PROJECT_ROOT / "maps" / "building_map_fine.yaml")
     (experiment_method, localization_mode, planning_mode, avoidance_mode) = (
@@ -248,7 +301,8 @@ def main() -> None:
         controller_config["waypoint_slowdown_distance_m"],
         controller_config["minimum_drive_speed_m_s"],
         controller_config["rotate_enter_heading_error_rad"],
-        controller_config["rotate_exit_heading_error_rad"],
+        (float(controller_config.get("student_rotate_exit_heading_error_rad", 0.12))
+         if astar_enabled else controller_config["rotate_exit_heading_error_rad"]),
         controller_config["heading_gain"],
         controller_config["maximum_angular_speed_rad_s"],
     )
@@ -268,6 +322,32 @@ def main() -> None:
     visualizer = DisplayVisualizer(display, fine_grid)
     run_dir = create_run_directory(PROJECT_ROOT)
     print(f"Run outputs: {run_dir}")
+    selected_mapping_mode = config.get("mapping", {}).get("mode", "off")
+    # Interactive sessions default to occupancy mapping, but the odometry
+    # baseline remains an unmodified baseline: never require MCL or launch
+    # a mapping process when the baseline method is chosen.
+    mapping_enabled = selected_mapping_mode == "occupancy_mapping" and localization_mode == "mcl"
+    mapper = None
+    map_popup = None
+    mapping_last_export_s = -1e5
+    if selected_mapping_mode == "occupancy_mapping" and not mapping_enabled:
+        print('[MAPPING] Occupancy mapping skipped for odometry_baseline.', flush=True)
+    if mapping_enabled:
+        mapping_config = config["mapping"]
+        mapper = StudentMapper(
+            bounds=mapping_config.get("bounds_m", [-4., -3., 4., 3.]),
+            resolution=float(mapping_config.get("resolution_m", 0.05)),
+            max_range=float(config["localization"]["lidar_max_range_m"]),
+        )
+        map_popup = MapPopupPublisher(
+            run_dir / "mapping", enabled=mapping_config.get("popup_enabled", True),
+            title="CMPE185 Dynamic Occupancy - LiDAR Detections",
+            view_mode='static_dynamic',
+        )
+        # DISPLAY-ONLY backdrop: static building walls are drawn under red
+        # LiDAR-confirmed cells. No learned map is fed to the original MCL+A*.
+        map_popup.set_static_map(fine_grid)
+        map_popup.launch()
     debug_logger = MCLDebugLogger(
         PROJECT_ROOT,
         enabled=bool(config["localization"].get("debug_log_enabled", True)),
@@ -295,13 +375,19 @@ def main() -> None:
     route_manager = RouteManager(
         goals,
         route_point_tolerance=float(controller_config["waypoint_tolerance_m"]),
-        goal_tolerance=float(config["evaluation"]["position_goal_tolerance_m"]),
+        # The official evaluator accepts 0.20 m of ground-truth error. The
+        # estimator has its own uncertainty, so the student must aim closer
+        # before it *reports* a goal. Baseline scoring remains untouched.
+        goal_tolerance=float(controller_config.get(
+            "student_goal_acceptance_tolerance_m", 0.10)),
     )
     if home_leg_test:
         route_manager.active_goal_index = len(goals) - 1
         print("[T67-TEST] Starting at Goal C; planning only HOME (A* waypoints remain automatic)", flush=True)
-    temporary_obstacles = TemporaryObstacleLayer(
-        confirmation_count=int(controller_config.get("temporary_obstacle_confirmation_count", 3)),
+    temporary_obstacles = (PersistentObstacleLayer if mapping_enabled else TemporaryObstacleLayer)(
+        confirmation_count=(int(config.get('mapping', {}).get('persistent_obstacle_confirmation_count', 2))
+                            if mapping_enabled else
+                            int(controller_config.get("temporary_obstacle_confirmation_count", 3))),
         ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
     )
     # A cautious kidnapped pose is not allowed to write into the persistent
@@ -318,11 +404,13 @@ def main() -> None:
     mission_complete = False
     step_count = 0
     route_version = 0
+    blocked_route_retry = BlockedRouteRetryPacer(interval_s=0.75)
     last_checked_obstacle_version = None
     provisional_obstacle_announced = False
     replan_count = 0
     last_shorter_route_check_s = -100.0
     last_replan_reason = ""
+    console_plan_limiter = ConsoleRateLimiter()
     last_plan_status = "PENDING" if astar_enabled else "BASELINE"
     next_plan_step = 0
     previous_localization_state = "LOCALIZING"
@@ -333,6 +421,8 @@ def main() -> None:
     cautious_encoder_travel_m = 0.0
     recovery_continuations_used = 0
     mission_complete_logged = False
+    last_goal_handoff_report = None
+    exhausted_goal_handoff = ExhaustedRouteGoalHandoff(hold_s=2.0)
     estimated_path_length_m = 0.0
     previous_estimate = None
     cautious_gate = CautiousNavigationGate(
@@ -447,6 +537,50 @@ def main() -> None:
             )
         last_global_refresh_count = refresh_count
         recovery_ambiguous = bool(mcl_diagnostics.get("recovery_ambiguous", False))
+        # Reobserve the already-confirmed obstacle BEFORE evaluating whether
+        # cautious navigation remains trustworthy. Previously this happened
+        # only after the gate, so the first unexpected blocker scan could
+        # revoke CAUTIOUS, discard its obstacle cells and strand the robot in
+        # recovery turns even when its pose stayed accurate (seeds 1 and 3).
+        provisional_observed_early = False
+        if cautious_gate.active and localization_state == "LOCALIZING" and scan_points:
+            current_hypotheses = localizer.get_recovery_hypotheses()
+            consistent_pose = (last_cautious_route_pose is not None
+                               and math.hypot(mcl_pose.x-last_cautious_route_pose[0],
+                                              mcl_pose.y-last_cautious_route_pose[1]) <= 0.25)
+            if consistent_pose and current_hypotheses:
+                provisional_obstacles.observe(
+                    scan_points, mcl_pose, fine_grid, robot.getTime(),
+                    localization_state="TRACKING",
+                )
+                provisional_observed_early = True
+                filtered_score = occlusion_adjusted_lidar_score(
+                    localizer, mcl_pose, scan_points, grid,
+                    provisional_obstacles.active_world_points(robot.getTime()),
+                )
+                if filtered_score is not None:
+                    mcl_diagnostics['cautious_occlusion_adjusted_score'] = filtered_score
+        # The goal coordinates are supplied to the robot by the assignment.
+        # They are *not* Supervisor truth. Near an intermediate destination,
+        # close-wall scan endpoints can briefly disagree with the coarse MCL
+        # map even when a previously stable pose follows encoder motion.
+        # Allow a bounded continuation gate to identify this condition.
+        current_goal_for_gate = route_manager.current_goal()
+        if current_goal_for_gate is not None:
+            mcl_diagnostics['cautious_current_goal_distance_m'] = math.hypot(
+                mcl_pose.x - current_goal_for_gate[0],
+                mcl_pose.y - current_goal_for_gate[1],
+            )
+        proximity_goals = []
+        if route_manager.active_goal_index < len(goals) - 1:
+            proximity_goals.append(route_manager.current_goal())
+        if 0 < route_manager.active_goal_index < len(goals):
+            proximity_goals.append(tuple(goals[route_manager.active_goal_index - 1]['position']))
+        mcl_diagnostics['cautious_nearest_goal_distance_m'] = min(
+            (math.hypot(mcl_pose.x - x, mcl_pose.y - y)
+             for x, y in proximity_goals if x is not None),
+            default=float('inf'),
+        )
         cautious_navigation = cautious_gate.update(
             localization_state, mcl_diagnostics, localizer.get_recovery_hypotheses(),
             odometry_pose=odometry_pose,
@@ -454,6 +588,9 @@ def main() -> None:
         )
         mcl_diagnostics['cautious_navigation_active'] = cautious_navigation
         mcl_diagnostics['cautious_navigation_reason'] = cautious_gate.reason
+        mcl_diagnostics['cautious_goal_vicinity_grace'] = bool(
+            cautious_navigation and cautious_gate.last_goal_vicinity_grace
+        )
         # Use encoder travel, not changes in the MCL estimate, as evidence
         # that cautious routing reached a different physical viewpoint.
         if cautious_gate.active or cautious_gate.transition == "demoted":
@@ -474,10 +611,11 @@ def main() -> None:
             if astar_enabled:
                 route_manager.request_replan("PATH_INVALID")
             print("[T5] CAUTIOUS_NAVIGATION: one stable hypothesis dominates translated scans; "
-                  "resuming at limited speed while MCL continues testing alternatives. "
-                  "This is NOT a confirmed localization.", flush=True)
+                  "following A* at normal cruise speed with obstacle safety active. "
+                  "This is NOT confirmed localization.", flush=True)
             logger.log_event(robot.getTime(), "CAUTIOUS_NAVIGATION_STARTED")
         elif cautious_gate.transition == "demoted":
+            demoted_obstacle_count = provisional_obstacles.active_count(robot.getTime())
             # A provisional hypothesis is no longer trusted. Drop *all* map
             # obstacles tied to that coordinate frame immediately.
             provisional_obstacles = TemporaryObstacleLayer(
@@ -500,8 +638,16 @@ def main() -> None:
                     recovery_continuations_used += 1
                 recovery_motion.resume()
             cautious_encoder_travel_m = 0.0
-            print("[T5] Cautious localization became unreliable. "
-                  "Stopping route following and resuming bounded exploration if available.", flush=True)
+            adjusted = mcl_diagnostics.get('cautious_occlusion_adjusted_score')
+            adjusted_note = (f", wall_visible_score={adjusted:.3f}"
+                             if adjusted is not None else "")
+            print("[T5] Cautious localization became unreliable "
+                  f"(scan_score={mcl_diagnostics.get('measurement_score', 0.0):.3f}"
+                  f"{adjusted_note}, "
+                  f"obstacle_cells={demoted_obstacle_count}, "
+                  f"reason={cautious_gate.reason}). "
+                  "Stopping route following; bounded exploration resumes if available.",
+                  flush=True)
             logger.log_event(robot.getTime(), "CAUTIOUS_NAVIGATION_STOPPED")
         elif cautious_gate.transition == "promoted":
             provisional_obstacle_announced = False
@@ -515,6 +661,42 @@ def main() -> None:
             localizer,
             localization_mode,
         )
+        if mapper is not None:
+            mapping_config = config["mapping"]
+            # Never accumulate geometry while kidnapped/localizing or while
+            # cautiously pursuing a merely provisional MCL hypothesis.
+            trusted_for_mapping = (localization_state == "TRACKING"
+                                   and not cautious_navigation
+                                   and localizer.get_confidence() >= float(
+                                       mapping_config.get("min_mcl_confidence", 0.65)))
+            # Map acquisition stays independent of T7 dynamic-memory planning. Reduce its
+            # work independently of the full SLAM cadence and frozen MCL path.
+            mapping_steps = max(1, int(mapping_config.get(
+                "occupancy_update_every_steps", mapping_config.get("update_every_steps", 5))))
+            if step_count % mapping_steps == 0:
+                mapper.update(estimate, scan_points, trusted=trusted_for_mapping,
+                              max_beams=int(mapping_config.get(
+                                  "occupancy_max_update_beams",
+                                  mapping_config.get("max_update_beams", 120))))
+            if step_count % 8 == 0:
+                map_popup.publish(
+                    mapper, robot.getTime(), estimate, goals,
+                    route=(route_manager.route[route_manager.route_index:]
+                           if route_manager.state == "FOLLOW" else ()),
+                    status=f"MCL occupancy mapping / {localization_state} / "
+                           f"trusted={int(trusted_for_mapping)}",
+                    interval_s=float(mapping_config.get("popup_refresh_interval_s", 1.5)),
+                    dynamic_points=temporary_obstacles.active_world_points(robot.getTime()),
+                    candidate_dynamic_points=temporary_obstacles.pending_world_points(robot.getTime()),
+                    dynamic_ttl_s=None,
+                    dynamic_cell_size_m=fine_grid.resolution,
+                )
+            if robot.getTime() - mapping_last_export_s >= float(
+                    mapping_config.get("export_interval_s", 30.)):
+                mapper.save(run_dir / "mapping", pose=estimate, goals=goals,
+                            status=f"MCL mapping / {localization_state}")
+                mapping_last_export_s = robot.getTime()
+
         if previous_estimate is not None:
             estimated_path_length_m += math.hypot(
                 estimate.x - previous_estimate[0],
@@ -559,11 +741,95 @@ def main() -> None:
                 localization_loss_pending_recovery = False
             previous_localization_state = localization_state
 
+        # A provisional global-start estimate can be a few centimetres
+        # displaced even when its particle cloud is compact. Approaching a
+        # delivery goal more closely prevents the controller from skipping A
+        # when the Supervisor's physical distance is just outside 0.20 m
+        # (seed 3: 0.216 m at the premature A handoff). Normal TRACKING keeps
+        # the original 0.10 m acceptance tolerance.
+        regular_goal_tolerance_m = float(controller_config.get(
+            "student_goal_acceptance_tolerance_m", 0.10))
+        route_manager.goal_tolerance = student_goal_tolerance(
+            regular_goal_tolerance_m, mcl_state=localization_state,
+            cautious_active=cautious_navigation, diagnostics=mcl_diagnostics,
+        )
         localization_ready = (
             (localization_state == "TRACKING" or cautious_navigation)
             and not recovery_motion.active
             and (not cautious_navigation or len(scan_points) >= 3)
         )
+
+        # Goal handoff runs independently of waypoint-route bookkeeping and
+        # dynamic-obstacle replanning. A Webots uncertain-start trace reached
+        # Goal A to within 0.071 m, yet its exhausted A* route stayed on A.
+        # Do not conflate "arrived at goal" with "trusted global pose": the
+        # cautious bridge advances *intermediate* goals only, using an MCL-
+        # evidence guard, and never changes the localizer's tracking state.
+        # This runs before planning so a successful A -> B handoff can request
+        # a fresh B route in the same control step.
+        if astar_enabled and localization_ready and not mission_complete:
+            prior_goal = route_manager.active_goal_index
+            current_goal_xy = route_manager.current_goal()
+            if current_goal_xy is not None:
+                goal_distance_m = math.hypot(
+                    current_goal_xy[0] - estimate.x,
+                    current_goal_xy[1] - estimate.y,
+                )
+                if advance_intermediate_goal_if_ready(
+                    route_manager, estimate,
+                    localization_ready=localization_ready,
+                    mcl_state=localization_state,
+                    cautious_active=cautious_navigation,
+                    initialization_mode=initialization_mode,
+                    diagnostics=mcl_diagnostics,
+                    number_of_goals=len(goals),
+                ):
+                    # Task 3's event vocabulary is fixed. Even an unconfirmed
+                    # handoff is a controller-side GOAL_REACHED event; ground
+                    # truth scoring remains solely the Supervisor's job.
+                    logger.log_event(
+                        robot.getTime(), "GOAL_REACHED",
+                        details=str(goals[prior_goal].get("name", prior_goal)),
+                    )
+                    if localization_state != "TRACKING":
+                        print(
+                            f"[T5] Provisional goal {goals[prior_goal]['name']} "
+                            "reached; following the next leg cautiously "
+                            "(MCL still unconfirmed).", flush=True,
+                        )
+                    safety.reset_for_waypoint()
+                    # A new leg must not inherit a stale cautious pose-jump
+                    # anchor from the just-completed leg.
+                    last_cautious_route_pose = None
+                    last_goal_handoff_report = None
+                    exhausted_goal_handoff.reset()
+                elif goal_distance_m <= route_manager.goal_tolerance:
+                    # A single event per goal documents the gate state if the
+                    # robot is physically near an estimated goal but cannot
+                    # safely hand it off; do not flood Webots console output.
+                    report_key = (prior_goal, localization_state,
+                                  bool(cautious_navigation))
+                    if report_key != last_goal_handoff_report:
+                        denial = provisional_goal_blockers(
+                            mcl_state=localization_state,
+                            cautious_active=cautious_navigation,
+                            initialization_mode=initialization_mode,
+                            diagnostics=mcl_diagnostics,
+                            has_next_goal=prior_goal < len(goals) - 1,
+                        ) if localization_state != "TRACKING" else ()
+                        print(
+                            f"[T5] Goal handoff held: "
+                            f"goal={goals[prior_goal]['name']}; "
+                            f"distance_m={goal_distance_m:.3f}; "
+                            f"route={route_manager.route_index}/{route_manager.route_count}; "
+                            f"cautious={int(bool(cautious_navigation))}; "
+                            f"MCL={localization_state}; "
+                            f"initial_global={int(bool(mcl_diagnostics.get('recovery_initial_global_start', False)))}; "
+                            f"blocked_by={','.join(denial) or 'route_goal_tolerance_or_runtime_state'}; "
+                            f"scan_score={float(mcl_diagnostics.get('measurement_score', 0.0)):.3f}",
+                            flush=True,
+                        )
+                        last_goal_handoff_report = report_key
 
         if localization_ready:
             if localization_state == "TRACKING":
@@ -579,10 +845,13 @@ def main() -> None:
                     elif cautious_navigation:
                         # Provisional route only. This layer is reset if MCL
                         # changes its mind and never updates the trusted map.
-                        provisional_obstacles.observe(
-                            scan_points, estimate, fine_grid, now_s,
-                            localization_state="TRACKING",
-                        )
+                        # Avoid counting this scan twice if the confidence
+                        # gate already refreshed the occluder evidence.
+                        if not provisional_observed_early:
+                            provisional_obstacles.observe(
+                                scan_points, estimate, fine_grid, now_s,
+                                localization_state="TRACKING",
+                            )
                         if (not provisional_obstacle_announced
                                 and provisional_obstacles.active_count(now_s) > 0):
                             provisional_obstacle_announced = True
@@ -606,14 +875,6 @@ def main() -> None:
                 route_manager.advance_route(estimate)
                 if route_manager.route_index != prior_point:
                     safety.reset_for_waypoint()
-                prior_goal = route_manager.active_goal_index
-                if localization_state == "TRACKING" and route_manager.advance_goal(estimate):
-                    logger.log_event(
-                        now_s, "GOAL_REACHED",
-                        details=str(goals[prior_goal].get("name", prior_goal)),
-                    )
-                    safety.reset_for_waypoint()
-
                 if route_manager.state == "COMPLETE":
                     mission_complete = True
                 elif route_manager.state == "NO_PATH" and step_count >= next_plan_step:
@@ -676,9 +937,14 @@ def main() -> None:
                                     route_manager.request_replan("SHORTER_ROUTE")
 
                 # A* is only entered on a route-manager transition, not each tick.
-                if not mission_complete and route_manager.needs_plan():
+                if (not mission_complete and route_manager.needs_plan()
+                        and blocked_route_retry.ready(now_s, route_manager.replan_reason)):
                     current_goal = route_manager.current_goal()
                     if current_goal is not None:
+                        # Count actual A* attempts, not each LiDAR map edit.
+                        # During a blocked-route retry pause the route remains
+                        # invalid and no stale follower command is allowed.
+                        blocked_route_retry.note_attempt(now_s)
                         reason = (
                             route_manager.replan_reason
                             if route_manager.replan_reason != "NONE"
@@ -709,14 +975,20 @@ def main() -> None:
                             active_route_clearance_m = selected_clearance_m
                             safety.reset_for_waypoint()
                             next_plan_step = step_count
-                            print(
-                                f"[T6] A* {goals[route_manager.active_goal_index]['name']}: "
-                                f"{remaining_route_length((estimate.x, estimate.y), planned_route):.2f} m, "
-                                f"{len(planned_route)} generated points; "
-                                f"temporary cells={active_obstacles.active_count(now_s)}; "
-                                f"reason={reason}; wall clearance={selected_clearance_m:.3f}m",
-                                flush=True,
-                            )
+                            # Route events remain in student.csv on *every* replan.
+                            # Avoid hundreds of near-identical Webots console lines.
+                            goal_name = goals[route_manager.active_goal_index]['name']
+                            if console_plan_limiter.should_print(
+                                (goal_name, reason), now_s, interval_s=20.0
+                            ):
+                                print(
+                                    f"[T6] A* {goal_name}: "
+                                    f"{remaining_route_length((estimate.x, estimate.y), planned_route):.2f} m, "
+                                    f"{len(planned_route)} points; "
+                                    f"temporary cells={active_obstacles.active_count(now_s)}; "
+                                    f"reason={reason}; clearance={selected_clearance_m:.3f}m",
+                                    flush=True,
+                                )
                         else:
                             route_manager.mark_no_path()
                             # Keep one current A* failure snapshot per map
@@ -800,6 +1072,17 @@ def main() -> None:
                         "occupancy_grid": grid,
                         "safety_grid": active_safety_grid,
                         "delta_motion": delta_motion,
+                        # Only choose probing motions when *scan agreement*
+                        # has not separated the remaining map hypotheses.
+                        # Never use this heuristic to declare TRACKING.
+                        "scan_tied_alternatives": (
+                            recovery_search_active
+                            and int(mcl_diagnostics.get("recovery_hypothesis_count", 0)) >= 2
+                            and int(mcl_diagnostics.get("recovery_observation_count", 0)) >= 5
+                            and float(mcl_diagnostics.get("recovery_translation_m", 0.0)) >= 0.2
+                            and float(mcl_diagnostics.get("measurement_score", 0.0)) >= 0.70
+                            and float(mcl_diagnostics.get("recovery_competitor_score_margin", 1.0)) < 0.05
+                        ),
                     } if active_recovery_enabled else {}),
                 )
             else:
@@ -841,7 +1124,9 @@ def main() -> None:
                 default=float("inf"),
             )
             controller_state = (
-                "waiting_for_path" if last_plan_status == "NO_PATH"
+                "waiting_for_blocked_route_retry"
+                if route_manager.needs_plan() and route_manager.replan_reason == "BLOCKED"
+                else "waiting_for_path" if last_plan_status == "NO_PATH"
                 else "waiting_for_start_clearance" if last_plan_status == "INVALID_START"
                 else f"planner_{last_plan_status.lower()}"
             )
@@ -853,17 +1138,77 @@ def main() -> None:
                 default=float("inf"),
             )
             controller_state = "route_waiting"
+            # Secondary, time-confirmed handoff for an exhausted route at an
+            # intermediate goal during unknown-start cautious navigation.
+            # This is intentionally downstream of the ordinary goal check:
+            # the uploaded Webots trace reached A, then remained here despite
+            # satisfying the localizer's own provisional gate.  Do not change
+            # the MCL state or permit this exception for kidnapped recovery.
+            if exhausted_goal_handoff.update(
+                    route_manager, estimate, now_s=robot.getTime(),
+                    mcl_state=localization_state,
+                    cautious_active=cautious_navigation,
+                    initialization_mode=initialization_mode,
+                    diagnostics=mcl_diagnostics, number_of_goals=len(goals)):
+                completed = route_manager.active_goal_index - 1
+                logger.log_event(robot.getTime(), "GOAL_REACHED",
+                                 details=str(goals[completed].get("name", completed)))
+                print(f"[T5] Exhausted-route provisional goal "
+                      f"{goals[completed]['name']} confirmed after sustained "
+                      "arrival; moving to next goal (MCL still unconfirmed).",
+                      flush=True)
+                mission_goal_index = route_manager.active_goal_index
+                route = []
+                active_waypoint = 0
+                safety.reset_for_waypoint()
+                last_cautious_route_pose = None
+                controller_state = "provisional_goal_handoff"
+            elif (localization_state == "LOCALIZING"
+                  and cautious_navigation
+                  and initialization_mode == "global_free_space"
+                  and route_manager.current_goal() is not None):
+                # Persist an exact refusal reason in the *normal* telemetry
+                # stream even if Webots or its console is closed early.
+                current = route_manager.current_goal()
+                distance = math.hypot(estimate.x-current[0],
+                                      estimate.y-current[1])
+                if distance <= 0.20 and step_count % 100 == 0:
+                    print(f"[T5] Waiting at goal {goals[route_manager.active_goal_index]['name']}: "
+                          f"estimated_distance={distance:.3f}m; "
+                          f"target_tolerance={route_manager.goal_tolerance:.3f}m; "
+                          f"handoff={exhausted_goal_handoff.reason}", flush=True)
+                    # Persist a small diagnostic separate from the fixed T3
+                    # CSV contract. It survives an interrupted Webots console
+                    # and contains only estimator evidence, never truth.
+                    try:
+                        with (run_dir / "goal_handoff_debug.jsonl").open(
+                                "a", encoding="utf-8") as handoff_log:
+                            handoff_log.write(json.dumps({
+                                "time_s": robot.getTime(),
+                                "goal": goals[route_manager.active_goal_index]["name"],
+                                "estimated_distance_m": round(distance, 5),
+                                "goal_tolerance_m": route_manager.goal_tolerance,
+                                "reason": exhausted_goal_handoff.reason,
+                                "mcl_state": localization_state,
+                                "cautious_active": cautious_navigation,
+                                "initialization_mode": initialization_mode,
+                                "recovery_active": bool(mcl_diagnostics.get("recovery_active", False)),
+                                "scan_score": float(mcl_diagnostics.get("measurement_score", 0.0)),
+                                "top_hypothesis_probability": float(mcl_diagnostics.get("top_hypothesis_probability", 0.0)),
+                            }) + "\n")
+                    except OSError:
+                        pass
         else:
             linear_speed, angular_speed = follower.command(
                 estimate,
                 route[active_waypoint],
             )
-            if cautious_navigation:
-                linear_speed = min(linear_speed, 0.035)
-                angular_speed = max(-0.30, min(0.30, angular_speed))
-            elif astar_enabled and active_route_clearance_m < inflation_radius_m:
-                # Tighter but still inflated and checked clearance deserves a
-                # lower cruise speed; emergency LiDAR stopping stays active.
+            # CAUTIOUS is an *estimate-confidence* state, not a drive-speed
+            # restriction. Use the normal follower command in both TRACKING and
+            # CAUTIOUS. Real obstacles still pass through SafetyLayer below and
+            # close-range steering/turning retains the follower's speed limits.
+            # Keep the same physical narrow-passage speed limit for both states.
+            if astar_enabled and active_route_clearance_m < inflation_radius_m:
                 linear_speed = min(linear_speed, float(controller_config.get(
                     "narrow_passage_max_speed_m_s", 0.055
                 )))
@@ -878,7 +1223,6 @@ def main() -> None:
                     linear_speed, angular_speed, scan_points,
                 )
             if cautious_navigation:
-                linear_speed = max(-0.035, min(linear_speed, 0.035))
                 controller_state = "cautious_" + follower.state
             else:
                 controller_state = follower.state
@@ -1027,6 +1371,16 @@ def main() -> None:
             logger.log_event(robot.getTime(), "MISSION_COMPLETE")
             mission_complete_logged = True
 
+    if mapper is not None:
+        mapper.save(run_dir / "mapping", pose=estimate, goals=goals,
+                    status="MCL occupancy mapping final")
+        if map_popup is not None:
+            map_popup.publish(mapper, robot.getTime(), estimate, goals,
+                              status="MCL occupancy mapping final", final=True,
+                              dynamic_points=temporary_obstacles.active_world_points(robot.getTime()),
+                              dynamic_ttl_s=temporary_obstacles.ttl_s,
+                              dynamic_cell_size_m=fine_grid.resolution)
+            map_popup.close()
     logger.close()
     debug_logger.close()
 

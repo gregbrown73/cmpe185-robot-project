@@ -65,6 +65,61 @@ def _goal_point(goal: object) -> tuple[float, float]:
     return _xy(goal)
 
 
+class DynamicReplanThrottle:
+    """Debounce LiDAR map churn without ever authorizing blocked driving.
+
+    The caller holds wheel commands at zero while ``waiting`` is true.
+    A real obstacle triggers the first replan immediately; subsequent map
+    changes cannot cause dozens of route installations per simulated second.
+    """
+
+    def __init__(self, minimum_interval_s: float = 0.85) -> None:
+        if minimum_interval_s < 0:
+            raise ValueError("minimum_interval_s must be non-negative")
+        self.minimum_interval_s = float(minimum_interval_s)
+        self.next_allowed_s = float('-inf')
+        self.waiting = False
+
+    def observe(self, blocked: bool, now_s: float) -> bool:
+        if not blocked:
+            self.waiting = False
+            return False
+        if float(now_s) < self.next_allowed_s:
+            self.waiting = True
+            return False
+        self.waiting = False
+        self.next_allowed_s = float(now_s) + self.minimum_interval_s
+        return True
+
+    def reset(self) -> None:
+        self.waiting = False
+
+
+class BlockedRouteRetryPacer:
+    """Allow obstructed-route replanning without a map-update feedback loop.
+
+    Detection and route invalidation remain immediate: this class ONLY delays
+    installing the replacement when another plan was attempted moments ago.
+    The caller holds both motors at zero while the route manager is waiting.
+    A persistent blockage gets another attempt after the bounded interval,
+    even when new LiDAR cells keep arriving. Other replan reasons are immediate.
+    """
+
+    def __init__(self, interval_s: float = 0.75):
+        if not 0.0 <= float(interval_s) <= 5.0:
+            raise ValueError("interval_s must be between 0 and 5 seconds")
+        self.interval_s = float(interval_s)
+        self.last_attempt_s = float('-inf')
+
+    def ready(self, now_s: float, reason: str) -> bool:
+        if reason != BLOCKED:
+            return True
+        return float(now_s) - self.last_attempt_s >= self.interval_s
+
+    def note_attempt(self, now_s: float) -> None:
+        self.last_attempt_s = float(now_s)
+
+
 class RouteManager:
     """Manage one generated route at a time across the A->B->C->HOME mission."""
 
@@ -259,4 +314,6 @@ __all__ = [
     "LOCALIZATION_RECOVERED",
     "PATH_INVALID",
     "SHORTER_ROUTE",
+    "DynamicReplanThrottle",
+    "BlockedRouteRetryPacer",
 ]

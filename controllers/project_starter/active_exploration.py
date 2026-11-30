@@ -140,7 +140,8 @@ class ActiveExplorationPlanner:
                 weight_sum += weight
         return weighted_total / weight_sum if weight_sum else 0.0
 
-    def choose(self, hypotheses, grid, *, safety_grid=None, excluded_turns=()) -> ExplorationAction | None:
+    def choose(self, hypotheses, grid, *, safety_grid=None, excluded_turns=(),
+               scan_tied_alternatives=False) -> ExplorationAction | None:
         """Return the best safe informative action or None for fixed fallback.
 
         Hypotheses are (probability, Pose2D) from StudentLocalizer. A low
@@ -153,6 +154,31 @@ class ActiveExplorationPlanner:
             for probability, pose in hypotheses
             if probability >= self.minimum_hypothesis_probability
         ]
+        if len(valid) < 2 and scan_tied_alternatives and hypotheses:
+            # Recovery-only sensing heuristic. A competitor can have almost
+            # zero *posterior* weight after many correlated scans while its
+            # mean LiDAR agreement remains indistinguishable from the winner.
+            # For deciding WHERE TO LOOK (not WHERE WE ARE), retain distinct
+            # alternatives. This never changes particle weights, reported pose,
+            # TRACKING gates, or the requirement that ALL candidate paths are
+            # physically safe under the map and live LiDAR.
+            winner = hypotheses[0][1]
+            distinct = [(1.0, winner)]
+            for _, candidate in hypotheses[1:]:
+                if all(hypot(candidate.x-pose.x, candidate.y-pose.y) >= 0.40
+                       or abs(wrap_angle(candidate.theta-pose.theta)) >= 0.40
+                       for _, pose in distinct):
+                    distinct.append((1.0, candidate))
+                    if len(distinct) == 4:
+                        break
+            if len(distinct) >= 2:
+                # These probabilities are for candidate-view selection ONLY.
+                # Giving the top mode modest priority avoids chasing a tiny
+                # alias while still considering how to DISPROVE that alias.
+                remainder = 0.35 / (len(distinct) - 1)
+                valid = [(0.65, distinct[0][1])] + [
+                    (remainder, pose) for _, pose in distinct[1:]
+                ]
         if len(valid) < 2:
             return None
         total = sum(probability for probability, _ in valid)
@@ -369,6 +395,7 @@ class ActiveLocalizationRecoveryMotion:
         occupancy_grid=None,
         safety_grid=None,
         delta_motion: tuple[float, float] = (0.0, 0.0),
+        scan_tied_alternatives: bool = False,
     ) -> tuple[float, float, float, str]:
         min_front = min(
             (hypot(x, y) for x, y in scan_points_robot
@@ -473,6 +500,7 @@ class ActiveLocalizationRecoveryMotion:
                 self.action = self.planner.choose(
                     hypotheses, occupancy_grid, safety_grid=safety_grid,
                     excluded_turns=self.rejected_turns,
+                    scan_tied_alternatives=scan_tied_alternatives,
                 )
                 if self.action is None:
                     self._fallback()
@@ -483,6 +511,7 @@ class ActiveLocalizationRecoveryMotion:
                     occupancy_grid=occupancy_grid,
                     safety_grid=safety_grid,
                     delta_motion=(0.0, 0.0),
+                    scan_tied_alternatives=scan_tied_alternatives,
                 )
             self.action_count += 1
             self.decision_count += 1

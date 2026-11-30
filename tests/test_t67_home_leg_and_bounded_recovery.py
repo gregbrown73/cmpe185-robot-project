@@ -94,7 +94,7 @@ class TargetedRouteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / 'run_home_leg'
             out_dir.mkdir()
-            with patch.dict(os.environ, {'CMPE185_TEST_HOME_LEG': '1', 'CMPE185_AUTO_SCENARIO': 'home_leg'}), \
+            with patch.dict(os.environ, {'CMPE185_TEST_HOME_LEG': '1', 'CMPE185_AUTO_SCENARIO': 'home_leg', 'CMPE185_MAPPING_MODE': 'off'}), \
                  patch.object(module, 'create_run_directory', return_value=out_dir), \
                  patch.object(module, 'StudentLocalizer', TestHomeLocalization), \
                  patch.object(module, 'Robot', FakeRobot):
