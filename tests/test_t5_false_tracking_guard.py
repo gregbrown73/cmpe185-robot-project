@@ -48,6 +48,10 @@ class KidnappedConfirmationRegression(unittest.TestCase):
 
     def test_sustained_distinctive_evidence_can_still_confirm(self):
         mcl = self.candidate(kidnapped=True, translation=0.72, views=19)
+        # Post-kidnap confirmation now requires at least some asymmetric
+        # static-map evidence; model one multi-hit crate observation here.
+        mcl._recovery_distinctive_observation_count = 1
+        mcl._recovery_distinctive_total_hits = 2
         self.assertEqual(mcl._classify_recovery(mcl._recovery_probabilities()), "resolved")
 
     def test_initial_global_search_uses_previous_gate(self):

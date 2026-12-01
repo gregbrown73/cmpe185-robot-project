@@ -81,16 +81,9 @@ class StudentLocalizer:
     KIDNAPPED_MATURE_MAX_SECOND_PROBABILITY = 0.005
     KIDNAPPED_MATURE_MIN_MEAN_SCORE_MARGIN = 0.035
     KIDNAPPED_MATURE_MIN_MEAN_SCORE = 0.90
-    # Late recovery rescue for the case where the robot has genuinely reached
-    # an asymmetric region and one hypothesis remains overwhelmingly dominant,
-    # but long corridor/wall views keep the average score margin below the
-    # historical 0.035 mature gate. results(20261201-084959) kidnapped seed 3
-    # was already back to ~5-8 cm pose error after ~3.9 m / 109 translated views
-    # and multiple crate observations, yet remained LOCALIZING until the motion
-    # budget exhausted because the mean-score margin stabilized near 0.007.
-    # This gate is deliberately late and requires repeated distinctive static
-    # observations, so the earlier 180-degree mirrored corridor hypothesis (zero
-    # distinctive observations) still cannot be promoted.
+    # Late recovery gate: after extensive motion and repeated observations,
+    # allow a dominant hypothesis with distinctive static-map evidence to exit
+    # LOCALIZING even when corridor symmetry keeps the average score margin low.
     KIDNAPPED_DISTINCTIVE_MATURE_TRANSLATION_M = 3.0
     KIDNAPPED_DISTINCTIVE_MATURE_OBSERVATIONS = 80
     KIDNAPPED_DISTINCTIVE_MATURE_MIN_MEAN_SCORE = 0.80
@@ -98,14 +91,15 @@ class StudentLocalizer:
     KIDNAPPED_DISTINCTIVE_MATURE_MAX_SECOND_PROBABILITY = 0.001
     KIDNAPPED_DISTINCTIVE_MATURE_MIN_MEAN_SCORE_MARGIN = 0.005
     KIDNAPPED_DISTINCTIVE_MATURE_MIN_DISTINCTIVE_OBSERVATIONS = 3
-    # Intermediate kidnapped recovery gate. results(10) showed a physically
-    # recovered pose at ~0.438 m / 12 translated observations, with a 0.937
-    # mean static-map scan score, +0.0278 competitor margin and 99.992% of the
-    # posterior on one mode.  Waiting for 0.50 m / 15 views stranded the robot
-    # beside a wall where information-seeking could mostly rotate in place.
-    # Allow that very strong evidence to resume navigation earlier, while
-    # tightening posterior/scan-quality requirements so the historical
-    # ~0.22 m / 6-view corridor alias still cannot pass this shortcut.
+    # Sustained cumulative asymmetric hits may satisfy only the late mature
+    # gate even when no single scan contains multiple distinctive hits.
+    KIDNAPPED_DISTINCTIVE_MATURE_MIN_TOTAL_HITS = 12
+    # After a detected kidnapping, the ordinary recovery gate must contain
+    # some asymmetric static-map evidence before returning to TRACKING.
+    KIDNAPPED_MIN_DISTINCTIVE_TOTAL_HITS = 6
+    # Strong-evidence shortcut: resume navigation earlier when a kidnapped
+    # robot has translated enough to gather independent views and one hypothesis
+    # has overwhelming posterior, scan-quality, and distinctive-map support.
     KIDNAPPED_STRONG_RESOLVE_TRANSLATION_M = 0.40
     KIDNAPPED_STRONG_RESOLVE_OBSERVATIONS = 12
     KIDNAPPED_STRONG_TOP_PROBABILITY = 0.999
@@ -122,6 +116,10 @@ class StudentLocalizer:
     KIDNAPPED_STRONG_MIN_DISTINCTIVE_OBSERVATIONS = 1
     DISTINCTIVE_STATIC_MIN_COMPONENT_CELLS = 4
     DISTINCTIVE_STATIC_MAX_COMPONENT_CELLS = 25
+    # A distinctive LiDAR hit must agree not only in endpoint location but also
+    # in range with the first mapped surface along that ray.  This blocks a
+    # wall return from becoming fake crate evidence under a mirrored pose.
+    DISTINCTIVE_STATIC_RANGE_TOLERANCE_M = 0.16
     DISTINCTIVE_STATIC_MIN_HITS_PER_VIEW = 2
     DISTINCTIVE_STATIC_NEIGHBOR_CELLS = 1
     RECOVERY_RESOLVE_TOP_PROBABILITY = 0.80
@@ -225,7 +223,6 @@ class StudentLocalizer:
         lidar_max_range_m: float = 4.0,
         random_seed: int = 185,
         recovery_global_refresh_enabled: bool = True,
-        recovery_local_scan_alignment_enabled: bool = True,
         tracking_heading_refinement_enabled: bool = False,
         dynamic_obstacle_severe_mismatch_threshold: float = 0.50,
     ) -> None:
@@ -267,7 +264,6 @@ class StudentLocalizer:
         self.inflation_radius_m = inflation_radius_m
         self.robot_radius_m = float(robot_radius_m)
         self.recovery_global_refresh_enabled = bool(recovery_global_refresh_enabled)
-        self.recovery_local_scan_alignment_enabled = bool(recovery_local_scan_alignment_enabled)
         self.tracking_heading_refinement_enabled = bool(tracking_heading_refinement_enabled)
         self.dynamic_obstacle_severe_mismatch_threshold = float(
             dynamic_obstacle_severe_mismatch_threshold
@@ -520,55 +516,74 @@ class StudentLocalizer:
                             <= self.DISTINCTIVE_STATIC_MAX_COMPONENT_CELLS):
                     self._distinctive_static_cells.update(component)
 
+    def _expected_distinctive_static_range(
+        self, pose: Pose2D, forward: float, left: float, occupancy_grid,
+        maximum_range_m: float,
+    ) -> float:
+        """Return range to the first mapped surface only when it is distinctive.
+
+        Recovery used to credit a beam whenever its transformed endpoint landed
+        near a crate cell.  Under a mirrored pose, an ordinary wall return can
+        occasionally land near that cell and accumulate false asymmetry evidence.
+        Here we ray-trace from the candidate pose and require the *first* mapped
+        occupied surface to be the isolated static component itself.
+        """
+        self._ensure_distinctive_static_cells(occupancy_grid)
+        observed_distance = hypot(forward, left)
+        if observed_distance <= 1e-9 or not isfinite(observed_distance):
+            return float("inf")
+
+        c, s = cos(pose.theta), sin(pose.theta)
+        direction_x = (c * forward - s * left) / observed_distance
+        direction_y = (s * forward + c * left) / observed_distance
+        # Fine enough to resolve the 10-cm occupancy cells while avoiding a
+        # cell-boundary miss from a coarse stepping interval.
+        step = max(0.0125, occupancy_grid.resolution * 0.25)
+        distance = max(0.025, 0.5 * step)
+        while distance <= maximum_range_m + 1e-9:
+            row, col = occupancy_grid.world_to_cell(
+                pose.x + distance * direction_x,
+                pose.y + distance * direction_y,
+            )
+            if not occupancy_grid.in_bounds(row, col):
+                return float("inf")
+            if occupancy_grid.occupied(row, col):
+                if (row, col) in self._distinctive_static_cells:
+                    return distance
+                # A wall or other non-distinctive surface occurs first.  The
+                # measured beam cannot be used as crate/asymmetry evidence.
+                return float("inf")
+            distance += step
+        return float("inf")
+
     def _count_distinctive_static_hits(
         self, pose: Pose2D, scan_points_robot, occupancy_grid
     ) -> int:
-        """Count LiDAR endpoints that agree with an isolated static feature.
+        """Count range-consistent LiDAR hits on isolated static features.
 
-        A candidate endpoint may land within one grid cell of the component to
-        tolerate the 10-cm occupancy discretization. The measured free ray must
-        also stay clear until shortly before the endpoint, preventing a distant
-        wall return from being credited as a crate hit through another wall.
+        A hit is credited only when the first mapped obstacle along that beam is
+        an isolated distinctive component and its predicted range agrees with the
+        measured LiDAR range.  This is intentionally stricter than endpoint-only
+        projection and is used only as kidnapped-recovery asymmetry evidence.
         """
         self._ensure_distinctive_static_cells(occupancy_grid)
         if not self._distinctive_static_cells or not scan_points_robot:
             return 0
 
-        c, s = cos(pose.theta), sin(pose.theta)
-        ray_step = min(0.075, 0.75 * occupancy_grid.resolution)
-        endpoint_margin = max(0.14, 1.4 * occupancy_grid.resolution)
+        tolerance = max(
+            self.DISTINCTIVE_STATIC_RANGE_TOLERANCE_M,
+            1.5 * occupancy_grid.resolution,
+        )
         hits = 0
         for forward, left in scan_points_robot:
             observed_distance = hypot(forward, left)
-            if observed_distance <= endpoint_margin:
+            if not isfinite(observed_distance) or observed_distance <= 0.10:
                 continue
-            world_x = pose.x + c * forward - s * left
-            world_y = pose.y + s * forward + c * left
-            row, col = occupancy_grid.world_to_cell(world_x, world_y)
-            near_distinctive = any(
-                (row + drow, col + dcol) in self._distinctive_static_cells
-                for drow in range(-self.DISTINCTIVE_STATIC_NEIGHBOR_CELLS,
-                                  self.DISTINCTIVE_STATIC_NEIGHBOR_CELLS + 1)
-                for dcol in range(-self.DISTINCTIVE_STATIC_NEIGHBOR_CELLS,
-                                  self.DISTINCTIVE_STATIC_NEIGHBOR_CELLS + 1)
+            expected_distance = self._expected_distinctive_static_range(
+                pose, forward, left, occupancy_grid, observed_distance + tolerance
             )
-            if not near_distinctive:
-                continue
-
-            direction_x = (c * forward - s * left) / observed_distance
-            direction_y = (s * forward + c * left) / observed_distance
-            distance = 0.20
-            blocked_early = False
-            while distance < observed_distance - endpoint_margin:
-                sample_row, sample_col = occupancy_grid.world_to_cell(
-                    pose.x + distance * direction_x,
-                    pose.y + distance * direction_y,
-                )
-                if occupancy_grid.occupied(sample_row, sample_col):
-                    blocked_early = True
-                    break
-                distance += ray_step
-            if not blocked_early:
+            if (isfinite(expected_distance)
+                    and abs(expected_distance - observed_distance) <= tolerance):
                 hits += 1
         return hits
 
@@ -825,99 +840,6 @@ class StudentLocalizer:
             score *= 1.0 - (1.0 - penalty) * fraction
             log_likelihood += contradictory_rays * log(penalty)
         return score, log_likelihood
-
-    def _robust_recovery_alignment_score(self, pose, scan_points, occupancy_grid):
-        """Map agreement robust to a minority of unexpected obstacle returns.
-
-        Keep the best 70% of endpoint likelihoods. A temporary box can cause
-        shorter-than-map returns, but should not drag a sound wall alignment
-        away. This is an *alignment score*, not global pose confidence.
-        """
-        if not occupancy_grid.footprint_clear(
-            pose.x, pose.y, self.robot_radius_m
-        ):
-            return 0.0
-        c, si = cos(pose.theta), sin(pose.theta)
-        scores = []
-        for forward, left in scan_points:
-            wx = pose.x + c * forward - si * left
-            wy = pose.y + si * forward + c * left
-            scores.append(self._endpoint_likelihood(
-                self._distance_to_obstacle(occupancy_grid, wx, wy)))
-        if len(scores) < 16:
-            return 0.0
-        scores.sort(reverse=True)
-        keep = max(12, int(0.70 * len(scores)))
-        return sum(scores[:keep]) / keep
-
-    def _refine_dominant_recovery_pose(self, selected_scan, occupancy_grid):
-        """Correct *small* odometry drift using local LiDAR-wall alignment.
-
-        Unlike the earlier recovery mode, which propagated candidate poses
-        solely by encoder delta after global initialization, this allows a
-        bounded local correction from real wall returns. It does not invent
-        candidates, resolve symmetric aliases, or change TRACKING criteria.
-
-        Do not run during initial global search: wait for a strongly dominant
-        pose supported by many independent translated views. Only search a
-        2.5 cm / 0.05 rad neighborhood, at most every third evidence view.
-        """
-        if (not self.recovery_local_scan_alignment_enabled
-                or len(selected_scan) < 16
-                or self._recovery_observation_count < 18
-                or self._recovery_observation_count % 3 != 0
-                or not self._recovery_hypotheses):
-            return False
-        probs = self._recovery_probabilities()
-        if not probs or probs[0] < 0.97 or (
-            len(probs) > 1 and probs[1] > 0.03
-        ):
-            return False
-        winner = self._recovery_hypotheses[0]
-        prior = winner.pose
-        baseline = self._robust_recovery_alignment_score(
-            prior, selected_scan, occupancy_grid)
-        if baseline < 0.55:
-            # Not enough consistent static returns to trust a local match.
-            return False
-        best = prior
-        best_adjusted = baseline
-        best_raw = baseline
-        for dx in (-0.025, 0.0, 0.025):
-            for dy in (-0.025, 0.0, 0.025):
-                for dtheta in (-0.05, 0.0, 0.05):
-                    if dx == 0.0 and dy == 0.0 and dtheta == 0.0:
-                        continue
-                    candidate = Pose2D(
-                        prior.x + dx, prior.y + dy,
-                        wrap_angle(prior.theta + dtheta))
-                    if not occupancy_grid.footprint_clear(
-                        candidate.x, candidate.y, self.robot_radius_m
-                    ):
-                        continue
-                    if (dx or dy) and not occupancy_grid.footprint_path_clear(
-                        prior.x, prior.y, candidate.x, candidate.y,
-                        self.robot_radius_m,
-                    ):
-                        continue
-                    raw = self._robust_recovery_alignment_score(
-                        candidate, selected_scan, occupancy_grid)
-                    # Resist drifting toward a single nearby wall on otherwise
-                    # ambiguous scans. A meaningful improvement must pay for
-                    # each small departure from the encoder prediction.
-                    penalty = 0.012 * (
-                        abs(dx) / 0.025 + abs(dy) / 0.025
-                        + abs(dtheta) / 0.05)
-                    adjusted = raw - penalty
-                    if adjusted > best_adjusted:
-                        best_adjusted = adjusted
-                        best_raw = raw
-                        best = candidate
-        if best is prior or best_raw - baseline < 0.025 or best_adjusted - baseline < 0.015:
-            return False
-        winner.pose = best
-        self._recovery_scan_alignment_count += 1
-        return True
 
     def _apply_measurement_update(self, selected_scan, occupancy_grid) -> None:
         scores = []
@@ -1507,6 +1429,11 @@ class StudentLocalizer:
         )
         mature_kidnapped_resolution = (
             self._recovery_started_from_loss
+            and (
+                self._recovery_distinctive_observation_count >= 1
+                or self._recovery_distinctive_total_hits
+                    >= self.KIDNAPPED_MIN_DISTINCTIVE_TOTAL_HITS
+            )
             and self._recovery_translation_m
                 >= self.KIDNAPPED_MATURE_RESOLVE_TRANSLATION_M
             and self._recovery_observation_count
@@ -1539,6 +1466,12 @@ class StudentLocalizer:
                     >= self.KIDNAPPED_STRONG_MIN_MEAN_SCORE_MARGIN
             )
         )
+        kidnapped_asymmetry_ready = (
+            not self._recovery_started_from_loss
+            or self._recovery_distinctive_observation_count >= 1
+            or self._recovery_distinctive_total_hits
+                >= self.KIDNAPPED_MIN_DISTINCTIVE_TOTAL_HITS
+        )
         distinctive_mature_kidnapped_resolution = (
             self._recovery_started_from_loss
             and self._recovery_translation_m
@@ -1551,8 +1484,12 @@ class StudentLocalizer:
                 >= self.KIDNAPPED_DISTINCTIVE_MATURE_TOP_PROBABILITY
             and second_probability
                 <= self.KIDNAPPED_DISTINCTIVE_MATURE_MAX_SECOND_PROBABILITY
-            and self._recovery_distinctive_observation_count
-                >= self.KIDNAPPED_DISTINCTIVE_MATURE_MIN_DISTINCTIVE_OBSERVATIONS
+            and (
+                self._recovery_distinctive_observation_count
+                    >= self.KIDNAPPED_DISTINCTIVE_MATURE_MIN_DISTINCTIVE_OBSERVATIONS
+                or self._recovery_distinctive_total_hits
+                    >= self.KIDNAPPED_DISTINCTIVE_MATURE_MIN_TOTAL_HITS
+            )
             and (
                 len(ranked) == 1
                 or score_margin
@@ -1562,6 +1499,7 @@ class StudentLocalizer:
         standard_evidence_ready = (
             self._recovery_translation_m >= min_translation
             and self._recovery_observation_count >= min_views
+            and kidnapped_asymmetry_ready
         )
         resolved = (
             (standard_evidence_ready or strong_kidnapped_resolution)
@@ -1736,7 +1674,6 @@ class StudentLocalizer:
 
         self._recovery_translation_since_evidence_m = 0.0
         self._recovery_observation_count += 1
-        self._refine_dominant_recovery_pose(selected_scan, occupancy_grid)
         probabilities = self._score_recovery_view(selected_scan, occupancy_grid)
         probabilities = self._prune_negligible_recovery_modes(probabilities)
         self._recovery_distinctive_last_hits = 0

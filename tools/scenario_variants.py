@@ -49,7 +49,12 @@ def variant_for_seed(seed: int, *, anchor: int = 1) -> dict:
         'kidnap_pose': list(KIDNAP_POSES[index]),
         'blocker_pose': list(BLOCKER_POSES[index]),
         'kidnap_time_s': float((25, 32, 39, 46, 53)[index]),
-        'blocker_place_s': float((12, 14, 16, 18, 20)[index]),
+        # Seed 5 used to place at 20 s. In the frozen 50-run matrix the
+        # robot was already at (-2.36,-0.50) while the 0.45 m box appeared
+        # at (-2.23,-0.28), creating immediate physical overlap/contact.
+        # Place that same route-blocking box two seconds earlier, before the
+        # robot reaches it; all methods still receive the identical fixture.
+        'blocker_place_s': float((12, 14, 16, 18, 18)[index]),
         'blocker_release_s': float((330, 360, 390, 420, 450)[index]),
     }
 

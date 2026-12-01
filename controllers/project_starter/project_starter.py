@@ -372,10 +372,6 @@ def main() -> None:
         recovery_global_refresh_enabled=bool(
             config["localization"].get("recovery_global_refresh_enabled", False)
         ),
-        recovery_local_scan_alignment_enabled=(
-            bool(config["localization"].get("recovery_local_scan_alignment_enabled", True))
-            and os.environ.get("CMPE185_DISABLE_RECOVERY_SCAN_ALIGNMENT", "0") != "1"
-        ),
         tracking_heading_refinement_enabled=bool(
             config["localization"].get("tracking_heading_refinement_enabled", True)
         ),
@@ -496,70 +492,29 @@ def main() -> None:
             ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
         )
     else:
-        if bool(controller_config.get("legacy_t7_obstacle_confirmation", True)):
-            # The older dc04f5d snapshot confirmed the blocker from consecutive
-            # LiDAR scans. In the new traces the 3-cm translated-view gate
-            # painted the same red box one strip at a time, repeatedly
-            # invalidating routes. Restore the simple trusted T7 detector by
-            # default while retaining the newer detector below for A/B tests.
-            temporary_obstacles = TemporaryObstacleLayer(
-                confirmation_count=int(controller_config.get(
-                    "temporary_obstacle_confirmation_count", 3)),
-                ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
-                single_cluster_mode=simple_dynamic_obstacle_mode,
-                single_cluster_min_cells=int(controller_config.get(
-                    "simple_dynamic_cluster_min_cells", 3)),
-                single_cluster_max_span_m=float(controller_config.get(
-                    "simple_dynamic_cluster_max_span_m", 0.75)),
-                single_cluster_max_cells=int(controller_config.get(
-                    "simple_dynamic_cluster_max_cells", 24)),
-            )
-        else:
-            temporary_obstacles = TemporaryObstacleLayer(
-                confirmation_count=int(controller_config.get(
-                    "temporary_obstacle_confirmation_count", 3)),
-                ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
-                wall_exclusion_base_m=float(controller_config.get(
-                    "temporary_obstacle_wall_exclusion_base_m", 0.18)),
-                wall_exclusion_range_fraction=float(controller_config.get(
-                    "temporary_obstacle_wall_exclusion_range_fraction", 0.04)),
-                extra_static_range_margin_m=float(controller_config.get(
-                    "temporary_obstacle_extra_static_range_margin_m", 0.02)),
-                independent_vote_interval_s=float(controller_config.get(
-                    "temporary_obstacle_vote_interval_s", 0.0)),
-                independent_vote_translation_m=float(controller_config.get(
-                    "temporary_obstacle_vote_translation_m", 0.03)),
-                maximum_observation_range_m=float(controller_config.get(
-                    "temporary_obstacle_max_range_m", 2.0)),
-            )
-    # A cautious kidnapped pose is not allowed to write into the persistent
-    # world obstacle memory. Keep a separate short-lived provisional layer
-    # for routing while a single stable hypothesis is being tested. It is
-    # discarded on demotion/promotion, never shared with verified TRACKING.
+        # Final T7 behavior: confirm one compact unexpected cluster from
+        # consecutive scans. This avoids route churn from painting the same
+        # blocker incrementally while keeping the dynamic obstacle responsive.
+        temporary_obstacles = TemporaryObstacleLayer(
+            confirmation_count=int(controller_config.get(
+                "temporary_obstacle_confirmation_count", 3)),
+            ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
+            single_cluster_mode=simple_dynamic_obstacle_mode,
+            single_cluster_min_cells=int(controller_config.get(
+                "simple_dynamic_cluster_min_cells", 3)),
+            single_cluster_max_span_m=float(controller_config.get(
+                "simple_dynamic_cluster_max_span_m", 0.75)),
+            single_cluster_max_cells=int(controller_config.get(
+                "simple_dynamic_cluster_max_cells", 24)),
+        )
+
+    # Unconfirmed localization never writes persistent obstacle cells. Keep a
+    # short-lived provisional layer only for local safety/route diagnostics.
     def fresh_provisional_obstacles():
-        if bool(controller_config.get("legacy_t7_obstacle_confirmation", True)):
-            return TemporaryObstacleLayer(
-                confirmation_count=int(controller_config.get(
-                    "temporary_obstacle_confirmation_count", 3)),
-                ttl_s=1.5,
-            )
-        # Newer provisional filtering remains available for A/B diagnosis.
         return TemporaryObstacleLayer(
             confirmation_count=int(controller_config.get(
                 "temporary_obstacle_confirmation_count", 3)),
             ttl_s=1.5,
-            wall_exclusion_base_m=float(controller_config.get(
-                "provisional_wall_exclusion_base_m", 0.20)),
-            wall_exclusion_range_fraction=float(controller_config.get(
-                "provisional_wall_exclusion_range_fraction", 0.10)),
-            extra_static_range_margin_m=float(controller_config.get(
-                "provisional_extra_static_range_margin_m", 0.16)),
-            independent_vote_interval_s=0.0,
-            independent_vote_translation_m=0.0,
-            maximum_observation_range_m=float(controller_config.get(
-                "provisional_obstacle_max_range_m", 1.60)),
-            wall_heading_uncertainty_rad=float(controller_config.get(
-                "provisional_wall_heading_uncertainty_rad", 0.22)),
         )
 
     provisional_obstacles = fresh_provisional_obstacles()
@@ -658,13 +613,6 @@ def main() -> None:
     else:
         recovery_motion = fixed_recovery_motion
     print(f"Localization recovery: {'active information-seeking' if active_recovery_enabled else 'fixed bounded pattern'}")
-    print(
-        "Recovery local scan alignment: "
-        + ("ENABLED" if getattr(localizer, "recovery_local_scan_alignment_enabled", True)
-           else "DISABLED (A/B diagnostic)"),
-        flush=True,
-    )
-
     print("CMPE 185 autonomous indoor delivery starter, release 4.0.0")
     if astar_enabled:
         print(
@@ -680,24 +628,14 @@ def main() -> None:
     )
     print("Frames: Webots ENU world (x-y floor, z up); robot/LiDAR FLU (+x forward, +y left)")
     print("Ground truth is recorded only by the evaluation Supervisor.")
-    print(
-        "MCL tracking scan: "
-        + ("dynamic-cell masked (experimental)"
-           if bool(config["localization"].get("tracking_dynamic_beam_mask_enabled", False))
-           else "full selected LiDAR scan (dc04f5d stability rollback)")
-    )
+    print("MCL tracking scan: full selected LiDAR scan")
     print(
         "MCL tracking heading stabilization: "
         + ("ENABLED (static-map yaw only, max 0.015 rad/event)"
            if bool(config["localization"].get("tracking_heading_refinement_enabled", False))
            else "DISABLED")
     )
-    print(
-        "T7 obstacle confirmation: "
-        + ("consecutive-scan legacy"
-           if bool(controller_config.get("legacy_t7_obstacle_confirmation", True))
-           else "translated-view filtered (experimental)")
-    )
+    print("T7 obstacle confirmation: compact consecutive-scan cluster")
     if bool(controller_config.get("max_speed_when_traveling", False)):
         print(
             f"Route travel speed: MAX cruise {robot_config['cruise_speed_m_s']:.4f} m/s "
@@ -720,23 +658,13 @@ def main() -> None:
         # obstacle cells are built from an unconfirmed pose and therefore must
         # never be allowed to explain away a bad static-map scan.
         dynamic_points_for_mcl = temporary_obstacles.active_world_points(now_s)
-        if bool(config["localization"].get(
-                "tracking_dynamic_beam_mask_enabled", False)):
-            localizer.update(
-                odometry_pose, delta_motion, scan_points, grid,
-                dynamic_obstacle_active=bool(dynamic_points_for_mcl),
-                dynamic_obstacle_points_world=dynamic_points_for_mcl,
-            )
-        else:
-            # Stability mode: keep every selected LiDAR beam in the MCL weight
-            # update, but tell the loss detector when the independent T7 layer
-            # has already confirmed an obstacle missing from the static map.
-            # This prevents the red blocker from masquerading as kidnapping
-            # without allowing the pose estimate to cherry-pick scan beams.
-            localizer.update(
-                odometry_pose, delta_motion, scan_points, grid,
-                dynamic_obstacle_active=bool(dynamic_points_for_mcl),
-            )
+        # Final tracking behavior: use every selected LiDAR beam. The trusted
+        # obstacle layer only tells the loss detector that a moderate mismatch
+        # may come from the red blocker; it never masks/cherry-picks scan beams.
+        localizer.update(
+            odometry_pose, delta_motion, scan_points, grid,
+            dynamic_obstacle_active=bool(dynamic_points_for_mcl),
+        )
         mcl_pose = localizer.get_estimate()
         localization_state = (
             localizer.get_state() if localization_mode == "mcl" else "TRACKING"

@@ -57,7 +57,8 @@ class Results6GoalCompletionRegressions(unittest.TestCase):
         self.assertIn(
             "dynamic_obstacle_active=bool(dynamic_points_for_mcl)", source
         )
-        self.assertIn("Stability mode: keep every selected LiDAR beam", source)
+        self.assertIn("Final tracking behavior: use every selected LiDAR beam", source)
+        self.assertNotIn("dynamic_obstacle_points_world=dynamic_points_for_mcl", source)
 
     def test_max_speed_policy_is_preserved(self):
         config = json.loads((ROOT / "config" / "project_config.json").read_text())

@@ -17,17 +17,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
 
-# Representative component and integration gates for quick iteration. The
-# complete suite is still required before committing the T5-T8 milestone.
+# Representative final-behavior gates for quick iteration. The reduced full
+# suite keeps unique coverage for mission completion, recovery, T7, T10, and SLAM.
 QUICK_MODULES = (
-    "test_task5",
-    "test_t5_false_tracking_guard",
-    "test_task6",
-    "test_task7",
-    "test_task3",
-    "test_task67_merge_integration",
+    "test_localization",
+    "test_planning",
+    "test_t10_results11_scan_consistency_recovery",
+    "test_t10_distinctive_recovery_evidence",
+    "test_t10_final_matrix_recovery_guard",
+    "test_t10_cautious_goal_progression",
+    "test_task10_seeded_matrix",
+    "test_mapping_slam",
 )
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)

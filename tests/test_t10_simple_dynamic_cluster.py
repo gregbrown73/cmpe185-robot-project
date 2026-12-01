@@ -59,10 +59,12 @@ class SingleClusterObstacleTests(unittest.TestCase):
         self.assertEqual(layer.active_count(0.6), 0)
         self.assertEqual(layer.version, 0)
 
-    def test_default_config_selects_simple_mode_and_old_recovery_alignment(self):
+    def test_default_config_selects_simple_production_mode(self):
         config = json.loads((ROOT / "config" / "project_config.json").read_text())
         self.assertTrue(config["controller"]["simple_dynamic_obstacle_mode"])
-        self.assertFalse(config["localization"]["recovery_local_scan_alignment_enabled"])
+        self.assertNotIn("recovery_local_scan_alignment_enabled", config["localization"])
+        self.assertNotIn("tracking_dynamic_beam_mask_enabled", config["localization"])
+        self.assertNotIn("legacy_t7_obstacle_confirmation", config["controller"])
 
 
 if __name__ == "__main__":
