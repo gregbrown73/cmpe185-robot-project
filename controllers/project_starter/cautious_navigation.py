@@ -30,6 +30,7 @@ def student_goal_tolerance(regular_tolerance_m, *, mcl_state,
 def provisional_goal_blockers(
     *, mcl_state: str, cautious_active: bool, initialization_mode: str,
     diagnostics: dict, has_next_goal: bool,
+    held_at_goal: bool = False,
 ) -> tuple[str, ...]:
     """Explain why an unconfirmed goal handoff is disallowed.
 
@@ -65,7 +66,20 @@ def provisional_goal_blockers(
         and bool(diagnostics.get('cautious_goal_vicinity_grace', False))
         and float(diagnostics.get('cautious_current_goal_distance_m', float('inf'))) <= 0.10
     )
-    minimum_goal_scan_score = (0.46 if near_goal_grace else
+    # Saved seed-3 trace: the robot was already physically inside A's 0.20-m
+    # scoring radius with an estimated 5.4-cm goal error, but its *static* map
+    # endpoint score stayed at 0.573 while parked beside the upper room wall.
+    # The strict 0.65 handoff floor left it waiting forever. Only the
+    # time-confirmed exhausted-route handoff may use this mature 0.55 floor;
+    # never lower initial localization or full TRACKING requirements.
+    held_arrival = (
+        held_at_goal and mature_goal_evidence
+        and float(diagnostics.get('cautious_current_goal_distance_m', float('inf'))) <= .075
+        and float(diagnostics.get('dominant_position_spread_m', float('inf'))) <= .12
+        and float(diagnostics.get('dominant_heading_spread_rad', float('inf'))) <= .20
+    )
+    minimum_goal_scan_score = (0.55 if held_arrival else
+                               0.46 if near_goal_grace else
                                0.65 if mature_goal_evidence else 0.80)
     checks = (
         ('mcl_not_localizing', mcl_state != 'LOCALIZING'),
@@ -123,6 +137,16 @@ def advance_intermediate_goal_if_ready(
     )
     if mcl_state != 'TRACKING' and not provisional_goal_allowed:
         return False
+    # A compact particle cloud can still be confidently wrong in this nearly
+    # symmetric building. Do not advance the physical mission sequence when
+    # the current full-scan/static-map agreement is poor. In the failing
+    # uncertain-start run, Goal A was accepted at score 0.450 while the robot
+    # was ~0.30 m from the estimated pose; successful nominal/blocked goal
+    # handoffs in the same suite were >=0.95. Holding the goal here gives the
+    # loss detector time to relocalize instead of poisoning the A->B->C order.
+    if (mcl_state == 'TRACKING'
+            and float(diagnostics.get('measurement_score', 1.0)) < 0.60):
+        return False
     return bool(route_manager.advance_goal(pose))
 
 
@@ -170,7 +194,7 @@ class ExhaustedRouteGoalHandoff:
         blockers = provisional_goal_blockers(
             mcl_state=mcl_state, cautious_active=cautious_active,
             initialization_mode=initialization_mode, diagnostics=diagnostics,
-            has_next_goal=True)
+            has_next_goal=True, held_at_goal=True)
         if blockers:
             self.reason = 'insufficient_evidence:' + ','.join(blockers)
             self.reset()
@@ -341,7 +365,7 @@ class CautiousNavigationGate:
             and bool(diagnostics.get('recovery_initial_global_start', False))
             and float(diagnostics.get('recovery_translation_m', 0.0)) >= 2.0
             and int(diagnostics.get('recovery_observation_count', 0)) >= 60
-            and float(diagnostics.get('recovery_competitor_score_margin', 0.0)) >= 0.02
+            and float(diagnostics.get('recovery_competitor_score_margin') or 0.0) >= 0.02
         )
         minimum_scan_score = (0.55 if continuing and (mapped_occlusion or mature_global_evidence)
                               else 0.74 if continuing
@@ -370,7 +394,7 @@ class CautiousNavigationGate:
             continuing and mature_global_evidence
             and float(diagnostics.get('cautious_nearest_goal_distance_m', float('inf'))) <= 0.45
             and scan_score >= 0.46
-            and float(diagnostics.get('recovery_competitor_score_margin', 0.0)) >= 0.025
+            and float(diagnostics.get('recovery_competitor_score_margin') or 0.0) >= 0.025
         )
         if scan_score >= minimum_scan_score:
             self._weak_scan_observations = 0

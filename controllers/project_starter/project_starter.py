@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
+import traceback
 from pathlib import Path
 
 from controller import Robot
@@ -54,6 +56,76 @@ from visualization import DisplayVisualizer
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PLANNING_MODES = {"provided_waypoints", "astar"}
 EXPERIMENT_METHODS = {"odometry_baseline", "mcl_only", "full_student_method"}
+
+
+# Runtime references used only for fail-safe shutdown/diagnostics.  Keeping this
+# outside the control loop means an unhandled controller exception can still
+# stop the wheels and leave a durable traceback even if Webots does not forward
+# the child controller's stderr to the matrix runner.
+_FATAL_RUNTIME: dict[str, object] = {}
+
+
+def _remember_fatal_runtime(**items) -> None:
+    _FATAL_RUNTIME.update({key: value for key, value in items.items() if value is not None})
+
+
+def _record_fatal_controller_error(exc: BaseException) -> None:
+    """Best-effort emergency stop plus durable controller-side traceback."""
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    for name in ("left_motor", "right_motor"):
+        motor = _FATAL_RUNTIME.get(name)
+        if motor is not None:
+            try:
+                motor.setVelocity(0.0)
+            except Exception:
+                pass
+
+    robot = _FATAL_RUNTIME.get("robot")
+    try:
+        time_s = float(robot.getTime()) if robot is not None else -1.0
+    except Exception:
+        time_s = -1.0
+
+    logger = _FATAL_RUNTIME.get("logger")
+    if logger is not None:
+        try:
+            # Preserve the project's fixed Task-3 event vocabulary; the
+            # dedicated fatal JSON/TXT files below are the authoritative marker.
+            logger.write(
+                time_s,
+                event_details=f"CONTROLLER_FATAL_ERROR: {type(exc).__name__}: {exc}",
+            )
+        except Exception:
+            pass
+
+    run_dir = _FATAL_RUNTIME.get("run_dir")
+    if run_dir is not None:
+        try:
+            run_dir = Path(run_dir)
+            (run_dir / "controller_fatal_error.txt").write_text(tb, encoding="utf-8")
+            (run_dir / "controller_fatal_error.json").write_text(
+                json.dumps({
+                    "time_s": time_s,
+                    "exception_type": type(exc).__name__,
+                    "message": str(exc),
+                }, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    for name in ("debug_logger", "logger"):
+        output = _FATAL_RUNTIME.get(name)
+        if output is not None:
+            try:
+                if hasattr(output, "flush"):
+                    output.flush()
+                output.close()
+            except Exception:
+                pass
+    print("[CONTROLLER-FATAL] Unhandled robot-controller exception; wheels commanded to zero.",
+          file=sys.stderr, flush=True)
+    print(tb, file=sys.stderr, flush=True)
 
 
 def load_json(path: Path) -> dict:
@@ -235,6 +307,7 @@ def main() -> None:
     right_motor.setPosition(float("inf"))
     left_motor.setVelocity(0.0)
     right_motor.setVelocity(0.0)
+    _remember_fatal_runtime(robot=robot, left_motor=left_motor, right_motor=right_motor)
     motor_acceleration = float(config["robot"].get("motor_acceleration_rad_s2", -1.0))
     if motor_acceleration > 0.0:
         left_motor.setAcceleration(motor_acceleration)
@@ -272,8 +345,17 @@ def main() -> None:
         particle_count=config["localization"]["particle_count_recommendation"],
         initial_position_std_m=config["localization"]["initial_position_std_m"],
         initial_heading_std_rad=config["localization"]["initial_heading_std_rad"],
-        inflation_radius_m=inflation_radius_m,
-        robot_radius_m=float(robot_config["body_radius_m"]),
+        # Localization pose validity is intentionally center-cell based.
+        # The map metadata carries a 0.20 m *planning* inflation radius and
+        # the physical robot radius is used by A*/navigation safety, but using
+        # either here biases MCL away from legitimate near-wall poses and can
+        # erase an otherwise-correct particle cloud in one update.
+        inflation_radius_m=float(
+            config["localization"].get("validity_inflation_radius_m", 0.0)
+        ),
+        robot_radius_m=float(
+            config["localization"].get("validity_robot_radius_m", 0.01)
+        ),
         motion_distance_noise_fraction=config["localization"]["motion_distance_noise_fraction"],
         motion_heading_noise_fraction=config["localization"]["motion_heading_noise_fraction"],
         ess_resample_fraction=config["localization"]["ess_resample_fraction"],
@@ -290,6 +372,16 @@ def main() -> None:
         recovery_global_refresh_enabled=bool(
             config["localization"].get("recovery_global_refresh_enabled", False)
         ),
+        recovery_local_scan_alignment_enabled=(
+            bool(config["localization"].get("recovery_local_scan_alignment_enabled", True))
+            and os.environ.get("CMPE185_DISABLE_RECOVERY_SCAN_ALIGNMENT", "0") != "1"
+        ),
+        tracking_heading_refinement_enabled=bool(
+            config["localization"].get("tracking_heading_refinement_enabled", True)
+        ),
+        dynamic_obstacle_severe_mismatch_threshold=float(
+            config["localization"].get("dynamic_obstacle_severe_mismatch_threshold", 0.50)
+        ),
     )
     initialization_mode = os.environ.get(
         "CMPE185_MCL_INITIALIZATION_MODE",
@@ -305,6 +397,7 @@ def main() -> None:
          if astar_enabled else controller_config["rotate_exit_heading_error_rad"]),
         controller_config["heading_gain"],
         controller_config["maximum_angular_speed_rad_s"],
+        bool(controller_config.get("max_speed_when_traveling", False)),
     )
     safety = SafetyLayer(
         controller_config["emergency_stop_distance_m"],
@@ -321,6 +414,7 @@ def main() -> None:
     )
     visualizer = DisplayVisualizer(display, fine_grid)
     run_dir = create_run_directory(PROJECT_ROOT)
+    _remember_fatal_runtime(run_dir=run_dir)
     print(f"Run outputs: {run_dir}")
     selected_mapping_mode = config.get("mapping", {}).get("mode", "off")
     # Interactive sessions default to occupancy mapping, but the odometry
@@ -367,6 +461,7 @@ def main() -> None:
         random_seed=mcl_seed,
         configuration=config,
     )
+    _remember_fatal_runtime(logger=logger, debug_logger=debug_logger)
 
     # Keep the supplied route permanently available for baseline comparison.
     baseline_route = [tuple(point) for point in waypoints_data["baseline_waypoints"]]
@@ -384,20 +479,90 @@ def main() -> None:
     if home_leg_test:
         route_manager.active_goal_index = len(goals) - 1
         print("[T67-TEST] Starting at Goal C; planning only HOME (A* waypoints remain automatic)", flush=True)
-    temporary_obstacles = (PersistentObstacleLayer if mapping_enabled else TemporaryObstacleLayer)(
-        confirmation_count=(int(config.get('mapping', {}).get('persistent_obstacle_confirmation_count', 2))
-                            if mapping_enabled else
-                            int(controller_config.get("temporary_obstacle_confirmation_count", 3))),
-        ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
+    simple_dynamic_obstacle_mode = bool(
+        controller_config.get("simple_dynamic_obstacle_mode", True)
     )
+    if simple_dynamic_obstacle_mode and not mapping_enabled:
+        print(
+            "[T7] Simplified dynamic obstacles: one compact trusted cluster; "
+            "no provisional map writes while localization is unconfirmed.",
+            flush=True,
+        )
+
+    if mapping_enabled:
+        temporary_obstacles = PersistentObstacleLayer(
+            confirmation_count=int(config.get('mapping', {}).get(
+                'persistent_obstacle_confirmation_count', 2)),
+            ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
+        )
+    else:
+        if bool(controller_config.get("legacy_t7_obstacle_confirmation", True)):
+            # The older dc04f5d snapshot confirmed the blocker from consecutive
+            # LiDAR scans. In the new traces the 3-cm translated-view gate
+            # painted the same red box one strip at a time, repeatedly
+            # invalidating routes. Restore the simple trusted T7 detector by
+            # default while retaining the newer detector below for A/B tests.
+            temporary_obstacles = TemporaryObstacleLayer(
+                confirmation_count=int(controller_config.get(
+                    "temporary_obstacle_confirmation_count", 3)),
+                ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
+                single_cluster_mode=simple_dynamic_obstacle_mode,
+                single_cluster_min_cells=int(controller_config.get(
+                    "simple_dynamic_cluster_min_cells", 3)),
+                single_cluster_max_span_m=float(controller_config.get(
+                    "simple_dynamic_cluster_max_span_m", 0.75)),
+                single_cluster_max_cells=int(controller_config.get(
+                    "simple_dynamic_cluster_max_cells", 24)),
+            )
+        else:
+            temporary_obstacles = TemporaryObstacleLayer(
+                confirmation_count=int(controller_config.get(
+                    "temporary_obstacle_confirmation_count", 3)),
+                ttl_s=float(controller_config.get("temporary_obstacle_ttl_s", 5.0)),
+                wall_exclusion_base_m=float(controller_config.get(
+                    "temporary_obstacle_wall_exclusion_base_m", 0.18)),
+                wall_exclusion_range_fraction=float(controller_config.get(
+                    "temporary_obstacle_wall_exclusion_range_fraction", 0.04)),
+                extra_static_range_margin_m=float(controller_config.get(
+                    "temporary_obstacle_extra_static_range_margin_m", 0.02)),
+                independent_vote_interval_s=float(controller_config.get(
+                    "temporary_obstacle_vote_interval_s", 0.0)),
+                independent_vote_translation_m=float(controller_config.get(
+                    "temporary_obstacle_vote_translation_m", 0.03)),
+                maximum_observation_range_m=float(controller_config.get(
+                    "temporary_obstacle_max_range_m", 2.0)),
+            )
     # A cautious kidnapped pose is not allowed to write into the persistent
     # world obstacle memory. Keep a separate short-lived provisional layer
     # for routing while a single stable hypothesis is being tested. It is
     # discarded on demotion/promotion, never shared with verified TRACKING.
-    provisional_obstacles = TemporaryObstacleLayer(
-        confirmation_count=int(controller_config.get("temporary_obstacle_confirmation_count", 3)),
-        ttl_s=1.5,
-    )
+    def fresh_provisional_obstacles():
+        if bool(controller_config.get("legacy_t7_obstacle_confirmation", True)):
+            return TemporaryObstacleLayer(
+                confirmation_count=int(controller_config.get(
+                    "temporary_obstacle_confirmation_count", 3)),
+                ttl_s=1.5,
+            )
+        # Newer provisional filtering remains available for A/B diagnosis.
+        return TemporaryObstacleLayer(
+            confirmation_count=int(controller_config.get(
+                "temporary_obstacle_confirmation_count", 3)),
+            ttl_s=1.5,
+            wall_exclusion_base_m=float(controller_config.get(
+                "provisional_wall_exclusion_base_m", 0.20)),
+            wall_exclusion_range_fraction=float(controller_config.get(
+                "provisional_wall_exclusion_range_fraction", 0.10)),
+            extra_static_range_margin_m=float(controller_config.get(
+                "provisional_extra_static_range_margin_m", 0.16)),
+            independent_vote_interval_s=0.0,
+            independent_vote_translation_m=0.0,
+            maximum_observation_range_m=float(controller_config.get(
+                "provisional_obstacle_max_range_m", 1.60)),
+            wall_heading_uncertainty_rad=float(controller_config.get(
+                "provisional_wall_heading_uncertainty_rad", 0.22)),
+        )
+
+    provisional_obstacles = fresh_provisional_obstacles()
     route = [] if astar_enabled else baseline_route[:]
     active_waypoint = 0
     mission_goal_index = 0
@@ -407,6 +572,8 @@ def main() -> None:
     blocked_route_retry = BlockedRouteRetryPacer(interval_s=0.75)
     last_checked_obstacle_version = None
     provisional_obstacle_announced = False
+    last_provisional_debug_s = -100.0
+    last_trusted_obstacle_debug_s = -100.0
     replan_count = 0
     last_shorter_route_check_s = -100.0
     last_replan_reason = ""
@@ -491,6 +658,12 @@ def main() -> None:
     else:
         recovery_motion = fixed_recovery_motion
     print(f"Localization recovery: {'active information-seeking' if active_recovery_enabled else 'fixed bounded pattern'}")
+    print(
+        "Recovery local scan alignment: "
+        + ("ENABLED" if getattr(localizer, "recovery_local_scan_alignment_enabled", True)
+           else "DISABLED (A/B diagnostic)"),
+        flush=True,
+    )
 
     print("CMPE 185 autonomous indoor delivery starter, release 4.0.0")
     if astar_enabled:
@@ -507,6 +680,29 @@ def main() -> None:
     )
     print("Frames: Webots ENU world (x-y floor, z up); robot/LiDAR FLU (+x forward, +y left)")
     print("Ground truth is recorded only by the evaluation Supervisor.")
+    print(
+        "MCL tracking scan: "
+        + ("dynamic-cell masked (experimental)"
+           if bool(config["localization"].get("tracking_dynamic_beam_mask_enabled", False))
+           else "full selected LiDAR scan (dc04f5d stability rollback)")
+    )
+    print(
+        "MCL tracking heading stabilization: "
+        + ("ENABLED (static-map yaw only, max 0.015 rad/event)"
+           if bool(config["localization"].get("tracking_heading_refinement_enabled", False))
+           else "DISABLED")
+    )
+    print(
+        "T7 obstacle confirmation: "
+        + ("consecutive-scan legacy"
+           if bool(controller_config.get("legacy_t7_obstacle_confirmation", True))
+           else "translated-view filtered (experimental)")
+    )
+    if bool(controller_config.get("max_speed_when_traveling", False)):
+        print(
+            f"Route travel speed: MAX cruise {robot_config['cruise_speed_m_s']:.4f} m/s "
+            "(in-place turns and emergency safety may stop/reduce motion)"
+        )
     if debug_logger.path is not None:
         print(f"MCL debug log: {debug_logger.path}")
 
@@ -519,7 +715,28 @@ def main() -> None:
             right_encoder_value,
         )
         scan_points = lidar_points_in_robot_frame(lidar)
-        localizer.update(odometry_pose, delta_motion, scan_points, grid)
+        now_s = robot.getTime()
+        # Only the TRUSTED T7 layer may soften MCL loss detection. Provisional
+        # obstacle cells are built from an unconfirmed pose and therefore must
+        # never be allowed to explain away a bad static-map scan.
+        dynamic_points_for_mcl = temporary_obstacles.active_world_points(now_s)
+        if bool(config["localization"].get(
+                "tracking_dynamic_beam_mask_enabled", False)):
+            localizer.update(
+                odometry_pose, delta_motion, scan_points, grid,
+                dynamic_obstacle_active=bool(dynamic_points_for_mcl),
+                dynamic_obstacle_points_world=dynamic_points_for_mcl,
+            )
+        else:
+            # Stability mode: keep every selected LiDAR beam in the MCL weight
+            # update, but tell the loss detector when the independent T7 layer
+            # has already confirmed an obstacle missing from the static map.
+            # This prevents the red blocker from masquerading as kidnapping
+            # without allowing the pose estimate to cherry-pick scan beams.
+            localizer.update(
+                odometry_pose, delta_motion, scan_points, grid,
+                dynamic_obstacle_active=bool(dynamic_points_for_mcl),
+            )
         mcl_pose = localizer.get_estimate()
         localization_state = (
             localizer.get_state() if localization_mode == "mcl" else "TRACKING"
@@ -543,7 +760,9 @@ def main() -> None:
         # revoke CAUTIOUS, discard its obstacle cells and strand the robot in
         # recovery turns even when its pose stayed accurate (seeds 1 and 3).
         provisional_observed_early = False
-        if cautious_gate.active and localization_state == "LOCALIZING" and scan_points:
+        if (not simple_dynamic_obstacle_mode
+                and cautious_gate.active and localization_state == "LOCALIZING"
+                and scan_points):
             current_hypotheses = localizer.get_recovery_hypotheses()
             consistent_pose = (last_cautious_route_pose is not None
                                and math.hypot(mcl_pose.x-last_cautious_route_pose[0],
@@ -551,7 +770,7 @@ def main() -> None:
             if consistent_pose and current_hypotheses:
                 provisional_obstacles.observe(
                     scan_points, mcl_pose, fine_grid, robot.getTime(),
-                    localization_state="TRACKING",
+                    localization_state="TRACKING", motion_pose=odometry_pose,
                 )
                 provisional_observed_early = True
                 filtered_score = occlusion_adjusted_lidar_score(
@@ -584,7 +803,8 @@ def main() -> None:
         cautious_navigation = cautious_gate.update(
             localization_state, mcl_diagnostics, localizer.get_recovery_hypotheses(),
             odometry_pose=odometry_pose,
-            mapped_occlusion=provisional_obstacles.active_count(robot.getTime()) > 0,
+            mapped_occlusion=(not simple_dynamic_obstacle_mode
+                              and provisional_obstacles.active_count(robot.getTime()) > 0),
         )
         mcl_diagnostics['cautious_navigation_active'] = cautious_navigation
         mcl_diagnostics['cautious_navigation_reason'] = cautious_gate.reason
@@ -598,10 +818,7 @@ def main() -> None:
         if cautious_gate.transition == "entered":
             # Do not reuse provisional obstacles from an earlier, possibly
             # incorrect candidate pose.
-            provisional_obstacles = TemporaryObstacleLayer(
-                confirmation_count=int(controller_config.get("temporary_obstacle_confirmation_count", 3)),
-                ttl_s=1.5,
-            )
+            provisional_obstacles = fresh_provisional_obstacles()
             provisional_obstacle_announced = False
             cautious_encoder_travel_m = 0.0
             if active_recovery_enabled:
@@ -618,10 +835,7 @@ def main() -> None:
             demoted_obstacle_count = provisional_obstacles.active_count(robot.getTime())
             # A provisional hypothesis is no longer trusted. Drop *all* map
             # obstacles tied to that coordinate frame immediately.
-            provisional_obstacles = TemporaryObstacleLayer(
-                confirmation_count=int(controller_config.get("temporary_obstacle_confirmation_count", 3)),
-                ttl_s=1.5,
-            )
+            provisional_obstacles = fresh_provisional_obstacles()
             provisional_obstacle_announced = False
             if astar_enabled:
                 route_manager.request_replan("PATH_INVALID")
@@ -651,10 +865,7 @@ def main() -> None:
             logger.log_event(robot.getTime(), "CAUTIOUS_NAVIGATION_STOPPED")
         elif cautious_gate.transition == "promoted":
             provisional_obstacle_announced = False
-            provisional_obstacles = TemporaryObstacleLayer(
-                confirmation_count=int(controller_config.get("temporary_obstacle_confirmation_count", 3)),
-                ttl_s=1.5,
-            )
+            provisional_obstacles = fresh_provisional_obstacles()
             print("[T5] Cautious navigation promoted to verified TRACKING.", flush=True)
         estimate = select_localization_pose(
             odometry_pose,
@@ -841,8 +1052,33 @@ def main() -> None:
                         temporary_obstacles.observe(
                             scan_points, estimate, fine_grid, now_s,
                             localization_state="TRACKING",
+                            motion_pose=odometry_pose,
                         )
-                    elif cautious_navigation:
+                        if now_s - last_trusted_obstacle_debug_s >= 2.0:
+                            trusted_points = temporary_obstacles.active_world_points(now_s)
+                            if trusted_points:
+                                last_trusted_obstacle_debug_s = now_s
+                                try:
+                                    xs = [point[0] for point in trusted_points]
+                                    ys = [point[1] for point in trusted_points]
+                                    with (run_dir / 'trusted_obstacle_debug.jsonl').open(
+                                            'a', encoding='utf-8') as obstacle_debug:
+                                        obstacle_debug.write(json.dumps({
+                                            'time_s': round(now_s, 3),
+                                            'estimated_pose': [round(estimate.x, 4),
+                                                               round(estimate.y, 4),
+                                                               round(estimate.theta, 4)],
+                                            'confirmed_count': len(trusted_points),
+                                            'bbox_m': [round(min(xs), 3), round(min(ys), 3),
+                                                       round(max(xs), 3), round(max(ys), 3)],
+                                            'confirmed_world_points': [
+                                                [round(px, 3), round(py, 3)]
+                                                for px, py in trusted_points[:160]
+                                            ],
+                                        }) + '\n')
+                                except OSError:
+                                    pass
+                    elif cautious_navigation and not simple_dynamic_obstacle_mode:
                         # Provisional route only. This layer is reset if MCL
                         # changes its mind and never updates the trusted map.
                         # Avoid counting this scan twice if the confidence
@@ -850,7 +1086,7 @@ def main() -> None:
                         if not provisional_observed_early:
                             provisional_obstacles.observe(
                                 scan_points, estimate, fine_grid, now_s,
-                                localization_state="TRACKING",
+                                localization_state="TRACKING", motion_pose=odometry_pose,
                             )
                         if (not provisional_obstacle_announced
                                 and provisional_obstacles.active_count(now_s) > 0):
@@ -860,6 +1096,31 @@ def main() -> None:
                                   "This does NOT modify the trusted map.", flush=True)
                 active_obstacles = (provisional_obstacles if cautious_navigation
                                     else temporary_obstacles)
+                # A low-rate map-only trace lets us distinguish a real red
+                # blocker from wall returns projected into free space by an
+                # uncertain MCL heading. This trace contains estimator and
+                # robot LiDAR data only, never Supervisor ground truth.
+                if (cautious_navigation and not simple_dynamic_obstacle_mode
+                        and now_s - last_provisional_debug_s >= 2.0):
+                    last_provisional_debug_s = now_s
+                    confirmed_points = provisional_obstacles.active_world_points(now_s)
+                    if confirmed_points:
+                        try:
+                            with (run_dir / 'provisional_obstacle_debug.jsonl').open(
+                                    'a', encoding='utf-8') as obstacle_debug:
+                                obstacle_debug.write(json.dumps({
+                                    'time_s': round(now_s, 3),
+                                    'estimated_pose': [round(estimate.x, 4),
+                                                       round(estimate.y, 4),
+                                                       round(estimate.theta, 4)],
+                                    'confirmed_count': len(confirmed_points),
+                                    'confirmed_world_points': [
+                                        [round(px, 3), round(py, 3)]
+                                        for px, py in confirmed_points[:140]
+                                    ],
+                                }) + '\n')
+                        except OSError:
+                            pass
 
                 if cautious_navigation:
                     if last_cautious_route_pose is not None:
@@ -1081,7 +1342,9 @@ def main() -> None:
                             and int(mcl_diagnostics.get("recovery_observation_count", 0)) >= 5
                             and float(mcl_diagnostics.get("recovery_translation_m", 0.0)) >= 0.2
                             and float(mcl_diagnostics.get("measurement_score", 0.0)) >= 0.70
-                            and float(mcl_diagnostics.get("recovery_competitor_score_margin", 1.0)) < 0.05
+                            and float(mcl_diagnostics.get("recovery_competitor_score_margin")
+                                      if mcl_diagnostics.get("recovery_competitor_score_margin") is not None
+                                      else 1.0) < 0.05
                         ),
                     } if active_recovery_enabled else {}),
                 )
@@ -1208,7 +1471,8 @@ def main() -> None:
             # CAUTIOUS. Real obstacles still pass through SafetyLayer below and
             # close-range steering/turning retains the follower's speed limits.
             # Keep the same physical narrow-passage speed limit for both states.
-            if astar_enabled and active_route_clearance_m < inflation_radius_m:
+            if (not bool(controller_config.get("max_speed_when_traveling", False))
+                    and astar_enabled and active_route_clearance_m < inflation_radius_m):
                 linear_speed = min(linear_speed, float(controller_config.get(
                     "narrow_passage_max_speed_m_s", 0.055
                 )))
@@ -1386,4 +1650,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as exc:
+        _record_fatal_controller_error(exc)
+        raise

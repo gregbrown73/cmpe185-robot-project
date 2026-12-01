@@ -108,18 +108,18 @@ def validate_plan(plan, *, official=False):
     return True
 
 
-def quick_plan(*, seed=1, duration_s=240.0, stall_s=95.0,
+def quick_plan(*, seed=1, trials=1, duration_s=240.0, stall_s=95.0,
                scenarios=None, methods=None,
                uncertain_duration_s=None, uncertain_stall_s=None):
     # Short, deliberately incomplete smoke sessions: exercise startup,
     # perturbation, watchdog and exit paths, NOT full mission acceptance.
     # One nominal baseline, one student trial per required scenario, and
     # exactly the two SLAM extension scenarios. No occupancy-mapping method.
-    cases = build_plan(seed=seed, trials=1, duration_s=duration_s, stall_s=stall_s,
+    cases = build_plan(seed=seed, trials=trials, duration_s=duration_s, stall_s=stall_s,
                        scenarios=SCENARIOS, methods=('full_student_method',))
-    cases += build_plan(seed=seed, trials=1, duration_s=duration_s, stall_s=stall_s,
+    cases += build_plan(seed=seed, trials=trials, duration_s=duration_s, stall_s=stall_s,
                         scenarios=('nominal',), methods=('odometry_baseline',))
-    cases += build_plan(seed=seed, trials=1, duration_s=duration_s, stall_s=stall_s,
+    cases += build_plan(seed=seed, trials=trials, duration_s=duration_s, stall_s=stall_s,
                         scenarios=SLAM_SCENARIOS, methods=('slam',))
     # Full T10 always requires four goals; only the smoke supervisor exits
     # after the first TWO ordered ground-truth goals A and B.
@@ -276,7 +276,8 @@ def stop_process_tree(process: subprocess.Popen):
         process.wait()
 
 
-def run_one(webots, case, suite_folder, *, rendering=False, wallclock_limit_s=None):
+def run_one(webots, case, suite_folder, *, rendering=False, wallclock_limit_s=None,
+            disable_recovery_scan_alignment=False):
     slot = suite_folder / f"{case['scenario']}_t{case['trial']:02d}_{case['method']}"
     slot.mkdir(parents=True, exist_ok=True)
     results_folder = PROJECT_ROOT / 'results'
@@ -301,6 +302,7 @@ def run_one(webots, case, suite_folder, *, rendering=False, wallclock_limit_s=No
         'CMPE185_AUTO_BLOCKER_RELEASE_S': str(case['blocker_release_s']),
         'CMPE185_AUTO_BLOCKER_POSE': ','.join(map(str, case['blocker_pose'])),
         'CMPE185_AUTO_UNCERTAIN_POSE': ','.join(map(str, case['uncertain_start_pose'])),
+        'CMPE185_DISABLE_RECOVERY_SCAN_ALIGNMENT': ('1' if disable_recovery_scan_alignment else '0'),
     })
     command = [str(webots), '--stdout', '--stderr', '--batch', '--mode=fast']
     if not rendering:
@@ -409,7 +411,9 @@ def main(argv=None):
     parser.add_argument('--rendering', action='store_true', help='show 3D Webots (off by default)')
     parser.add_argument('--scenarios', nargs='+', choices=SCENARIOS, default=list(SCENARIOS))
     parser.add_argument('--methods', nargs='+', choices=METHODS, default=list(REQUIRED_METHODS))
-    parser.add_argument('--trials', type=int, default=5)
+    parser.add_argument('--trials', type=int, default=5,
+                        help=('trials per scenario (full default 5; quick default 1 unless '
+                              '--trials is explicitly supplied)'))
     parser.add_argument('--seed', type=int, default=1,
                         help='first trial seed; default 1 produces trial seeds 1,2,3,4,5')
     parser.add_argument('--duration', type=float, default=None,
@@ -418,6 +422,8 @@ def main(argv=None):
                         help='auto stop if no 0.15m movement / goal progress (full 180; quick 95, uncertain quick 210)')
     parser.add_argument('--wallclock-timeout', type=float, default=None,
                         help='hard real-time limit per Webots process; kills child controller tree too')
+    parser.add_argument('--disable-recovery-scan-alignment', action='store_true',
+                        help='A/B diagnostic: disable only the new bounded recovery local scan refinement')
     args = parser.parse_args(argv)
     if args.analyze:
         analyze_suite(args.analyze)
@@ -433,7 +439,9 @@ def main(argv=None):
             # running all 7 (previous bug). Official T10 is unaffected.
             requested = list(sys.argv[1:] if argv is None else argv)
             cases = quick_plan(
-                seed=args.seed, duration_s=duration, stall_s=stall,
+                seed=args.seed,
+                trials=(args.trials if '--trials' in requested else 1),
+                duration_s=duration, stall_s=stall,
                 uncertain_duration_s=(duration if args.duration is not None else None),
                 uncertain_stall_s=(stall if args.stall_seconds is not None else None),
                 scenarios=(args.scenarios if '--scenarios' in requested else None),
@@ -495,7 +503,8 @@ def main(argv=None):
                 run_one(webots, case, suite, rendering=args.rendering,
                         wallclock_limit_s=(args.wallclock_timeout if args.wallclock_timeout is not None
                                           else ((1800.0 if case['scenario'] == 'uncertain_start' else 480.0)
-                                                if smoke_suite else None)))
+                                                if smoke_suite else None)),
+                        disable_recovery_scan_alignment=args.disable_recovery_scan_alignment)
             except Exception as exc:
                 # Even an unexpected single-trial problem cannot abort the rest.
                 slot.mkdir(parents=True, exist_ok=True)

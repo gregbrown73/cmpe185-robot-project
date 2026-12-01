@@ -50,6 +50,17 @@ class SeededMatrixTest(unittest.TestCase):
         self.assertEqual(uncertain['stall_s'], 210.0)
         self.assertTrue(validate_plan(cases))
 
+    def test_filtered_quick_matrix_can_repeat_across_five_seeds(self):
+        cases = quick_plan(
+            trials=5,
+            scenarios=('nominal', 'uncertain_start', 'blocked_route'),
+            methods=('full_student_method',),
+        )
+        self.assertEqual(len(cases), 15)
+        self.assertEqual({case['seed'] for case in cases}, {1, 2, 3, 4, 5})
+        self.assertTrue(all(case['smoke_goal_target'] == 2 for case in cases))
+        self.assertTrue(validate_plan(cases))
+
     def test_bad_seed_or_unpaired_plan_rejected(self):
         cases = build_plan()
         cases[0]['blocker_pose'] = [1.0, 1.0]

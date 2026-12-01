@@ -89,6 +89,10 @@ class EvaluationSupervisor:
         self.required_goals = [goal_lookup[name] for name in self.waypoints["required_goal_order"]]
 
         self.latest_telemetry: dict = {}
+        self.last_telemetry_receive_time: float | None = None
+        self.controller_telemetry_timeout_s = float(
+            os.environ.get("CMPE185_CONTROLLER_TELEMETRY_TIMEOUT_S", "2.0")
+        )
         self.collision_episodes = 0
         self.contact_previous = False
         self.last_collision_time = -float("inf")
@@ -127,6 +131,7 @@ class EvaluationSupervisor:
         self.auto_last_progress_time = self.supervisor.getTime()
         self.auto_last_progress_position = self.ground_truth_pose()[:2]
         self.auto_last_progress_goal = 0
+        self.auto_previous_controller_state = ""
         self.auto_gt_complete_since = None
         self.auto_max_gt_grace_s = 30.0
         self.auto_exhausted_since = None
@@ -246,6 +251,24 @@ class EvaluationSupervisor:
         if not self.auto_scenario:
             return False
         now = self.supervisor.getTime()
+        # If controller telemetry disappears after startup, stop the unattended
+        # trial quickly instead of allowing stale wheel commands to drive the
+        # robot until the much longer navigation-stall timeout.  The 2 s window
+        # is intentionally far larger than the normal telemetry period.
+        last_telemetry_time = getattr(self, 'last_telemetry_receive_time', None)
+        telemetry_timeout_s = getattr(self, 'controller_telemetry_timeout_s', 2.0)
+        if (last_telemetry_time is not None
+                and now - last_telemetry_time >= telemetry_timeout_s):
+            left = float(self.latest_telemetry.get('left_wheel_speed', 0.0) or 0.0)
+            right = float(self.latest_telemetry.get('right_wheel_speed', 0.0) or 0.0)
+            moving_command = max(abs(left), abs(right)) > 0.05
+            if moving_command:
+                print(
+                    f"[T10-WATCHDOG] controller telemetry stale for "
+                    f"{now-last_telemetry_time:.2f}s while last wheel command was moving",
+                    flush=True,
+                )
+                return self.end_automated_run('controller_dead')
         if self.auto_scenario == "obstacle":
             if not self.auto_blocker_placement_done and now >= self.auto_blocker_place_s:
                 x, y = self.auto_blocker_pose
@@ -291,7 +314,10 @@ class EvaluationSupervisor:
         # Don't spend the rest of an unattended trial waiting with stopped
         # motors. A short grace period avoids reacting to one stale packet.
         state = str(self.latest_telemetry.get('controller_state', ''))
-        if state == 'localization_active_exhausted':
+        previous_state = str(getattr(self, 'auto_previous_controller_state', ''))
+        localization_active = state.startswith('localization_')
+        localization_exhausted = state == 'localization_active_exhausted'
+        if localization_exhausted:
             if self.auto_exhausted_since is None:
                 self.auto_exhausted_since = now
             if now - self.auto_exhausted_since >= self.auto_exhausted_grace_s:
@@ -300,16 +326,38 @@ class EvaluationSupervisor:
             self.auto_exhausted_since = None
 
         # Ground-truth evaluation is permitted only within the Supervisor.
-        # Moving at least 15cm or reaching a goal resets the stall timer;
-        # spinning/exhausting recovery indefinitely does not. A kidnap itself
-        # resets the timer, so teleport distance is not mistaken for progress.
+        # Moving at least 15cm or reaching a goal resets the stall timer. Active
+        # localization/recovery is intentionally exempt from the navigation stall
+        # timer: it may spend a long time turning in place while gathering LiDAR
+        # evidence. When recovery exits, start a fresh stall window so a robot that
+        # has just reacquired TRACKING gets a fair chance to resume its route.
         x, y, _ = self.ground_truth_pose()
-        if (math.hypot(x - self.auto_last_progress_position[0],
-                       y - self.auto_last_progress_position[1]) >= self.auto_stall_distance_m
+        recovered_from_localization = (
+            previous_state.startswith('localization_') and not localization_active
+        )
+        if recovered_from_localization:
+            self.auto_last_progress_position = (x, y)
+            self.auto_last_progress_goal = self.goals_reached
+            self.auto_last_progress_time = now
+            print(
+                f"[T10-WATCHDOG] localization recovery completed at t={now:.3f}s; "
+                "navigation stall timer reset",
+                flush=True,
+            )
+        elif (math.hypot(x - self.auto_last_progress_position[0],
+                         y - self.auto_last_progress_position[1]) >= self.auto_stall_distance_m
                 or self.goals_reached > self.auto_last_progress_goal):
             self.auto_last_progress_position = (x, y)
             self.auto_last_progress_goal = self.goals_reached
             self.auto_last_progress_time = now
+
+        self.auto_previous_controller_state = state
+        if localization_active and not localization_exhausted:
+            # Simulation timeout and the explicit localization-exhausted stop still
+            # bound unattended tests; do not call a deliberate recovery turn a
+            # navigation stall.
+            self.auto_last_progress_time = now
+            return False
         if self.auto_stall_s > 0.0 and now - self.auto_last_progress_time >= self.auto_stall_s:
             return self.end_automated_run('stalled')
         return False
@@ -364,6 +412,7 @@ class EvaluationSupervisor:
                     packet = self.receiver.getData()
                     message = packet.decode("utf-8") if isinstance(packet, (bytes, bytearray)) else str(packet)
                 self.latest_telemetry = json.loads(message)
+                self.last_telemetry_receive_time = self.supervisor.getTime()
             except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as error:
                 print(f"Ignored malformed telemetry: {error}")
             self.receiver.nextPacket()

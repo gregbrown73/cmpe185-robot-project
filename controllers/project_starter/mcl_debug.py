@@ -36,6 +36,21 @@ class MCLDebugLogger:
         "wall_rejected_total",
         "recovery_translation_m",
         "recovery_observation_count",
+        "recovery_distinctive_observation_count",
+        "recovery_distinctive_total_hits",
+        "recovery_distinctive_last_hits",
+        "recovery_scan_alignment_count",
+        "tracking_robust_scan_input_beams",
+        "tracking_robust_scan_used_beams",
+        "tracking_robust_scan_active",
+        "tracking_boundary_hold_distance_m",
+        "tracking_boundary_hold_count",
+        "tracking_heading_refinement_count",
+        "tracking_heading_refinement_total_rad",
+        "tracking_heading_refinement_last_rad",
+        "tracking_heading_refinement_last_improvement",
+        "recovery_top_mean_score",
+        "recovery_best_competing_mean_score",
         "top_hypothesis_probability",
         "second_hypothesis_probability",
         "third_hypothesis_probability",
@@ -119,6 +134,51 @@ class MCLDebugLogger:
                 "wall_rejected_total": diagnostics.get("wall_rejected_total", 0),
                 "recovery_translation_m": diagnostics.get("recovery_translation_m", ""),
                 "recovery_observation_count": diagnostics.get("recovery_observation_count", ""),
+                "recovery_distinctive_observation_count": diagnostics.get(
+                    "recovery_distinctive_observation_count", 0
+                ),
+                "recovery_distinctive_total_hits": diagnostics.get(
+                    "recovery_distinctive_total_hits", 0
+                ),
+                "recovery_distinctive_last_hits": diagnostics.get(
+                    "recovery_distinctive_last_hits", 0
+                ),
+                "recovery_scan_alignment_count": diagnostics.get("recovery_scan_alignment_count", 0),
+                "tracking_robust_scan_input_beams": diagnostics.get(
+                    "tracking_robust_scan_input_beams", 0
+                ),
+                "tracking_robust_scan_used_beams": diagnostics.get(
+                    "tracking_robust_scan_used_beams", 0
+                ),
+                "tracking_robust_scan_active": int(bool(diagnostics.get(
+                    "tracking_robust_scan_active", False
+                ))),
+                "tracking_boundary_hold_distance_m": f"{float(diagnostics.get(
+                    "tracking_boundary_hold_distance_m", 0.0
+                )):.6f}",
+                "tracking_boundary_hold_count": int(diagnostics.get(
+                    "tracking_boundary_hold_count", 0
+                )),
+                "tracking_heading_refinement_count": int(diagnostics.get(
+                    "tracking_heading_refinement_count", 0
+                )),
+                "tracking_heading_refinement_total_rad": f"{float(diagnostics.get(
+                    'tracking_heading_refinement_total_rad', 0.0
+                )):.6f}",
+                "tracking_heading_refinement_last_rad": f"{float(diagnostics.get(
+                    'tracking_heading_refinement_last_rad', 0.0
+                )):.6f}",
+                "tracking_heading_refinement_last_improvement": f"{float(diagnostics.get(
+                    'tracking_heading_refinement_last_improvement', 0.0
+                )):.6f}",
+                "recovery_top_mean_score": (
+                    "" if diagnostics.get("recovery_top_mean_score") is None
+                    else f"{diagnostics['recovery_top_mean_score']:.6f}"
+                ),
+                "recovery_best_competing_mean_score": (
+                    "" if diagnostics.get("recovery_best_competing_mean_score") is None
+                    else f"{diagnostics['recovery_best_competing_mean_score']:.6f}"
+                ),
                 "top_hypothesis_probability": top,
                 "second_hypothesis_probability": second,
                 "third_hypothesis_probability": third,

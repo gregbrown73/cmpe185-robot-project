@@ -76,7 +76,8 @@ def run_slam_mission(config, waypoints_data, project_root, robot_class):
     follower = WaypointFollower(rc['cruise_speed_m_s'], cc['waypoint_slowdown_distance_m'],
                                 cc['minimum_drive_speed_m_s'], cc['rotate_enter_heading_error_rad'],
                                 cc['rotate_exit_heading_error_rad'], cc['heading_gain'],
-                                cc['maximum_angular_speed_rad_s'])
+                                cc['maximum_angular_speed_rad_s'],
+                                bool(cc.get('max_speed_when_traveling', False)))
     safety = SafetyLayer(cc['emergency_stop_distance_m'], cc['emergency_release_distance_m'],
                          cc['avoidance_distance_m'], cc['emergency_turn_speed_rad_s'],
                          cc['emergency_minimum_turn_steps'], cc['emergency_clear_steps'],

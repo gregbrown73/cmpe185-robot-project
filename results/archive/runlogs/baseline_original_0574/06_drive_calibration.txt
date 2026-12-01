@@ -1,8 +1,0 @@
-{
-  "estimated_wheel_radius_m": 0.019940193140459937,
-  "wheel_radius_sample_count": 6289,
-  "wheel_radius_used_for_track_m": 0.019940193140459937,
-  "estimated_effective_track_width_m": 0.05645507485924557,
-  "track_width_sample_count": 955
-}
-exit_code=0

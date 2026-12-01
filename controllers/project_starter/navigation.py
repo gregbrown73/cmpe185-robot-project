@@ -30,6 +30,7 @@ class WaypointFollower:
         rotate_exit_heading_error: float,
         gain_heading: float,
         maximum_angular_speed: float,
+        max_speed_when_traveling: bool = False,
     ) -> None:
         self.cruise_speed = cruise_speed
         self.slowdown_distance = max(0.01, slowdown_distance)
@@ -38,6 +39,7 @@ class WaypointFollower:
         self.rotate_exit_heading_error = rotate_exit_heading_error
         self.gain_heading = gain_heading
         self.maximum_angular_speed = maximum_angular_speed
+        self.max_speed_when_traveling = bool(max_speed_when_traveling)
         self.rotating = False
         self.state = "drive"
         self.last_distance = 0.0
@@ -69,13 +71,21 @@ class WaypointFollower:
             return 0.0, angular_speed
 
         self.state = "drive"
-        alignment = max(0.0, cos(heading_error))
-        distance_scale = min(1.0, distance / self.slowdown_distance)
-        approach_speed = max(
-            self.minimum_drive_speed,
-            self.cruise_speed * distance_scale,
-        )
-        linear_speed = approach_speed * alignment
+        if self.max_speed_when_traveling:
+            # Project policy: once the heading is inside the drive hysteresis
+            # band and a route segment is valid, request the physical maximum
+            # cruise speed.  Turning-in-place and the independent emergency
+            # safety layer may still stop/reduce motion.  The wheel conversion
+            # clamps the differential command to the hardware wheel ceiling.
+            linear_speed = self.cruise_speed
+        else:
+            alignment = max(0.0, cos(heading_error))
+            distance_scale = min(1.0, distance / self.slowdown_distance)
+            approach_speed = max(
+                self.minimum_drive_speed,
+                self.cruise_speed * distance_scale,
+            )
+            linear_speed = approach_speed * alignment
         return linear_speed, angular_speed
 
 

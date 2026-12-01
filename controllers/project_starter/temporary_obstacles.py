@@ -16,6 +16,8 @@ class _PendingCell:
 
     count: int
     last_seen_s: float
+    last_vote_s: float = float("-inf")
+    last_vote_pose: tuple[float, float, float] | None = None
 
 
 def _pose_xytheta(pose: object) -> tuple[float, float, float]:
@@ -31,7 +33,62 @@ def _pose_xytheta(pose: object) -> tuple[float, float, float]:
 class TemporaryObstacleLayer:
     """Track confirmed dynamic cells without modifying the static map."""
 
-    def __init__(self, confirmation_count: int = 3, ttl_s: float = 5.0) -> None:
+    def __init__(
+        self, confirmation_count: int = 3, ttl_s: float = 5.0,
+        *, wall_exclusion_base_m: float = 0.15,
+        wall_exclusion_range_fraction: float = 0.0,
+        extra_static_range_margin_m: float = 0.0,
+        independent_vote_interval_s: float = 0.0,
+        independent_vote_translation_m: float = 0.0,
+        maximum_observation_range_m: float = 4.0,
+        wall_heading_uncertainty_rad: float = 0.0,
+        single_cluster_mode: bool = False,
+        single_cluster_min_cells: int = 3,
+        single_cluster_max_span_m: float = 0.75,
+        single_cluster_max_cells: int = 24,
+    ) -> None:
+        # The default parameters reproduce the frozen, trusted T7 detector.
+        # During *unconfirmed* MCL localization, small heading errors can
+        # shift distant wall endpoints into unmapped free cells. Use an
+        # expanded, range-dependent wall exclusion only for that provisional
+        # layer; it cannot write to the trusted obstacle map.
+        for name, value in (
+            ('wall_exclusion_base_m', wall_exclusion_base_m),
+            ('wall_exclusion_range_fraction', wall_exclusion_range_fraction),
+            ('extra_static_range_margin_m', extra_static_range_margin_m),
+            ('independent_vote_interval_s', independent_vote_interval_s),
+            ('independent_vote_translation_m', independent_vote_translation_m),
+            ('wall_heading_uncertainty_rad', wall_heading_uncertainty_rad),
+        ):
+            if not isfinite(float(value)) or float(value) < 0:
+                raise ValueError(f'{name} must be finite and nonnegative')
+        self.wall_exclusion_base_m = float(wall_exclusion_base_m)
+        self.wall_exclusion_range_fraction = float(wall_exclusion_range_fraction)
+        self.extra_static_range_margin_m = float(extra_static_range_margin_m)
+        if not isfinite(float(maximum_observation_range_m)) or not 0.10 <= float(maximum_observation_range_m) <= 4.0:
+            raise ValueError("maximum_observation_range_m must be between 0.1 and 4.0")
+        # Default zero values preserve the original, trusted T7 behavior.
+        # Only the global-start provisional layer opts into independent-view
+        # voting, since repeated wall echoes at an uncertain heading are NOT
+        # independent evidence of an unexpected object.
+        self.independent_vote_interval_s = float(independent_vote_interval_s)
+        self.independent_vote_translation_m = float(independent_vote_translation_m)
+        self.maximum_observation_range_m = float(maximum_observation_range_m)
+        if float(wall_heading_uncertainty_rad) > .30:
+            raise ValueError('wall_heading_uncertainty_rad must not exceed 0.30')
+        self.wall_heading_uncertainty_rad = float(wall_heading_uncertainty_rad)
+        self.single_cluster_mode = bool(single_cluster_mode)
+        self.single_cluster_min_cells = max(1, int(single_cluster_min_cells))
+        self.single_cluster_max_span_m = float(single_cluster_max_span_m)
+        self.single_cluster_max_cells = max(1, int(single_cluster_max_cells))
+        if not isfinite(self.single_cluster_max_span_m) or self.single_cluster_max_span_m <= 0.0:
+            raise ValueError("single_cluster_max_span_m must be finite and positive")
+        # Simplified T7 mode keeps one compact unexpected object at a time.
+        # This matches the project world (one movable red blocker) and avoids
+        # turning every newly visible face cell into a separate planner edit.
+        self._cluster_pending_cells: set[tuple[int, int]] = set()
+        self._cluster_pending_count = 0
+        self._cluster_pending_last_seen_s = float("-inf")
         # Confirmation and expiry are deliberately conservative so one noisy
         # LiDAR return cannot permanently alter the planning map.
         if confirmation_count < 1:
@@ -95,6 +152,86 @@ class TemporaryObstacleLayer:
         return representatives
 
     @staticmethod
+    def _connected_components(cells: set[tuple[int, int]]) -> list[set[tuple[int, int]]]:
+        """Return 8-connected cell components."""
+        remaining = set(cells)
+        components: list[set[tuple[int, int]]] = []
+        while remaining:
+            seed = remaining.pop()
+            component = {seed}
+            stack = [seed]
+            while stack:
+                row, col = stack.pop()
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        if dr == 0 and dc == 0:
+                            continue
+                        candidate = (row + dr, col + dc)
+                        if candidate in remaining:
+                            remaining.remove(candidate)
+                            component.add(candidate)
+                            stack.append(candidate)
+            components.append(component)
+        return components
+
+    def _select_single_cluster(
+        self,
+        candidates: dict[tuple[int, int], tuple[float, float, float]],
+        grid: OccupancyGrid,
+    ) -> set[tuple[int, int]]:
+        """Select one compact unexpected object instead of many stray cells.
+
+        The assignment world contains one movable red blocker.  Selecting the
+        largest compact connected component rejects isolated projected wall
+        echoes and, critically, gives the planner one stable obstacle update
+        rather than dozens of cell-by-cell map revisions.
+        """
+        if not candidates:
+            return set()
+        valid: list[set[tuple[int, int]]] = []
+        for component in self._connected_components(set(candidates)):
+            if len(component) < self.single_cluster_min_cells:
+                continue
+            rows = [cell[0] for cell in component]
+            cols = [cell[1] for cell in component]
+            span = max(
+                (max(rows) - min(rows) + 1) * grid.resolution,
+                (max(cols) - min(cols) + 1) * grid.resolution,
+            )
+            if span <= self.single_cluster_max_span_m + 1e-9:
+                valid.append(component)
+        if not valid:
+            return set()
+        # Prefer support first, then the physically nearer cluster.
+        chosen = min(
+            valid,
+            key=lambda component: (
+                -len(component),
+                sum(candidates[cell][0] for cell in component) / len(component),
+            ),
+        )
+        if len(chosen) <= self.single_cluster_max_cells:
+            return chosen
+        # Preserve the observed footprint while bounding planner complexity:
+        # evenly sample the sorted cells instead of keeping only one centroid.
+        ordered = sorted(chosen)
+        count = self.single_cluster_max_cells
+        if count == 1:
+            return {ordered[len(ordered) // 2]}
+        indices = {round(i * (len(ordered) - 1) / (count - 1)) for i in range(count)}
+        return {ordered[index] for index in indices}
+
+    @staticmethod
+    def _clusters_overlap(
+        first: set[tuple[int, int]], second: set[tuple[int, int]], radius_cells: int = 2,
+    ) -> bool:
+        """True when two observations plausibly describe the same object."""
+        return any(
+            max(abs(a[0] - b[0]), abs(a[1] - b[1])) <= radius_cells
+            for a in first for b in second
+        )
+
+    @staticmethod
     def _world_point(
         pose: tuple[float, float, float],
         point_robot: tuple[float, float],
@@ -114,6 +251,13 @@ class TemporaryObstacleLayer:
         radius_m: float = 0.15,
     ) -> bool:
         """Ignore observations on or immediately beside known static walls."""
+        if radius_m > 0.15 + 1e-9:
+            # The provisional filter uses a larger, range-dependent radius.
+            # OccupancyGrid.footprint_clear tests disk vs. cell rectangles
+            # directly and is substantially cheaper than a large nested
+            # search over wall-cell centers at every LiDAR observation.
+            # Keep the original trusted-T7 0.15 m behavior byte-for-byte.
+            return not static_grid.footprint_clear(world_x, world_y, radius_m)
         cell = static_grid.world_to_cell(world_x, world_y)
         if not static_grid.in_bounds(*cell):
             return True
@@ -168,6 +312,7 @@ class TemporaryObstacleLayer:
         static_grid: OccupancyGrid,
         time_s: float,
         localization_state: str = "TRACKING",
+        *, motion_pose: object | None = None,
     ) -> bool:
         """Confirm LiDAR surfaces clearly closer than the static map predicts.
 
@@ -185,6 +330,10 @@ class TemporaryObstacleLayer:
             return changed
 
         robot_pose = _pose_xytheta(pose)
+        # In uncertain localization, the estimated pose can drift while the
+        # physical robot is stationary. Independent-view votes must be based
+        # on wheel-encoder odometry, NOT on jumps in the MCL hypothesis.
+        vote_pose = _pose_xytheta(motion_pose) if motion_pose is not None else robot_pose
         # A temporary observation is not permanent occupancy. A subsequent
         # LiDAR ray that clearly passes beyond its former surface is evidence
         # that the cell has become free. Require three consecutive clear scans
@@ -196,9 +345,9 @@ class TemporaryObstacleLayer:
             except (IndexError, TypeError, ValueError):
                 continue
             distance = hypot(px, py)
-            if isfinite(distance) and .05 <= distance <= 4.0:
+            if isfinite(distance) and .05 <= distance <= self.maximum_observation_range_m:
                 valid_rays.append((atan2(py, px), distance))
-        for cell in tuple(self._active):
+        for cell in (() if self.single_cluster_mode else tuple(self._active)):
             center_x, center_y = static_grid.cell_to_world(*cell)
             delta_x = center_x - robot_pose[0]
             delta_y = center_y - robot_pose[1]
@@ -242,28 +391,108 @@ class TemporaryObstacleLayer:
             except (IndexError, TypeError, ValueError):
                 continue
             distance = hypot(forward, left)
-            if not isfinite(distance) or not (0.05 <= distance <= 4.0):
+            if not isfinite(distance) or not (0.05 <= distance <= self.maximum_observation_range_m):
                 continue
             world_x, world_y = self._world_point(robot_pose, (forward, left))
             cell = static_grid.world_to_cell(world_x, world_y)
+            # Angular error produces lateral endpoint error proportional to
+            # range. The defaults remain exactly the historical T7 values;
+            # only cautious/unconfirmed observations widen this exclusion.
+            wall_exclusion_m = min(
+                0.65, self.wall_exclusion_base_m
+                + self.wall_exclusion_range_fraction * distance,
+            )
             if (not static_grid.in_bounds(*cell)
-                    or self._near_static_occupied(static_grid, world_x, world_y)):
+                    or self._near_static_occupied(
+                        static_grid, world_x, world_y, wall_exclusion_m)):
                 continue
+            # During unconfirmed global localization a heading error of ~0.2
+            # rad was observed before the seed-4 A->B stall. A known wall
+            # then projected into free grid cells and repeatedly invalidated
+            # A*. Reject an apparent new hit when a *small plausible yaw
+            # correction* would place it on a known wall. This filter is used
+            # ONLY by the provisional layer: trusted T7 defaults to zero.
+            # The range test below remains necessary to retain genuinely
+            # nearer obstacles such as the red movable blocker.
+            if self.wall_heading_uncertainty_rad:
+                theta = robot_pose[2]
+                wall_alias = False
+                for offset in (-self.wall_heading_uncertainty_rad,
+                               self.wall_heading_uncertainty_rad):
+                    altered_theta = theta + offset
+                    wx = robot_pose[0] + cos(altered_theta)*forward - sin(altered_theta)*left
+                    wy = robot_pose[1] + sin(altered_theta)*forward + cos(altered_theta)*left
+                    if self._near_static_occupied(static_grid, wx, wy, .12):
+                        wall_alias = True
+                        break
+                if wall_alias:
+                    continue
             if cell not in candidates or distance < candidates[cell][0]:
                 candidates[cell] = (distance, world_x, world_y)
 
         # A map endpoint at (roughly) the same range is a wall, not a new
         # obstacle. The 0.20-m discrepancy margin handles scan/pose noise and
         # Webots LiDAR origin offsets without suppressing a nearer cargo box.
-        margin = max(0.20, 2.0 * static_grid.resolution)
+        margin = (max(0.20, 2.0 * static_grid.resolution)
+                  + self.extra_static_range_margin_m)
+        unexpected: dict[tuple[int, int], tuple[float, float, float]] = {}
         for cell, (distance, world_x, world_y) in candidates.items():
             direction = ((world_x - robot_pose[0]) / distance,
                          (world_y - robot_pose[1]) / distance)
             predicted = self._expected_static_range(
                 static_grid, robot_pose[:2], direction, distance, margin
             )
-            if predicted <= distance + margin:
-                continue
+            if predicted > distance + margin:
+                unexpected[cell] = (distance, world_x, world_y)
+
+        if self.single_cluster_mode:
+            selected = self._select_single_cluster(unexpected, static_grid)
+            # Once one blocker is confirmed, freeze its shape.  New faces of
+            # the same box refresh the TTL but do not increment map version or
+            # invalidate the route again. A different cluster is ignored until
+            # the first blocker naturally expires/clears.
+            if self._active:
+                active_cells = set(self._active)
+                if selected and self._clusters_overlap(active_cells, selected):
+                    expiry = now + self.ttl_s
+                    for cell in self._active:
+                        self._active[cell] = expiry
+                        self._clear_scan_count[cell] = 0
+                self._pending.clear()
+                self._cluster_pending_cells.clear()
+                self._cluster_pending_count = 0
+                return changed
+
+            if not selected:
+                if now - self._cluster_pending_last_seen_s > self.ttl_s:
+                    self._cluster_pending_cells.clear()
+                    self._cluster_pending_count = 0
+                    self._pending.clear()
+                return changed
+
+            if (self._cluster_pending_cells
+                    and self._clusters_overlap(self._cluster_pending_cells, selected)):
+                self._cluster_pending_count += 1
+            else:
+                self._cluster_pending_count = 1
+            self._cluster_pending_cells = set(selected)
+            self._cluster_pending_last_seen_s = now
+            self._pending = {
+                cell: _PendingCell(self._cluster_pending_count, now)
+                for cell in selected
+            }
+            if self._cluster_pending_count >= self.confirmation_count:
+                expiry = now + self.ttl_s
+                self._active = {cell: expiry for cell in selected}
+                self._clear_scan_count = {cell: 0 for cell in selected}
+                self._pending.clear()
+                self._cluster_pending_cells.clear()
+                self._cluster_pending_count = 0
+                self.version += 1
+                changed = True
+            return changed
+
+        for cell, (distance, world_x, world_y) in unexpected.items():
             if cell in self._active:
                 self._active[cell] = now + self.ttl_s
                 self._clear_scan_count[cell] = 0
@@ -271,8 +500,17 @@ class TemporaryObstacleLayer:
             if cell not in self._pending:
                 self._pending[cell] = _PendingCell(0, now)
             pending = self._pending[cell]
-            pending.count += 1
             pending.last_seen_s = now
+            if now - pending.last_vote_s < self.independent_vote_interval_s:
+                continue
+            if (pending.last_vote_pose is not None
+                    and hypot(vote_pose[0] - pending.last_vote_pose[0],
+                              vote_pose[1] - pending.last_vote_pose[1])
+                    < self.independent_vote_translation_m):
+                continue
+            pending.count += 1
+            pending.last_vote_s = now
+            pending.last_vote_pose = vote_pose
             if pending.count >= self.confirmation_count:
                 self._active[cell] = now + self.ttl_s
                 del self._pending[cell]

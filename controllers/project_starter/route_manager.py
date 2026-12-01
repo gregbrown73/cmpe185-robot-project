@@ -224,7 +224,19 @@ class RouteManager:
         progressed = False
         while self.route_index < len(self.route):
             target = self.route[self.route_index]
-            if hypot(target[0] - current_pose[0], target[1] - current_pose[1]) > self.route_point_tolerance:
+            # The final route point is normally the exact mission goal. If
+            # the MCL controller uses a tighter goal acceptance radius than
+            # the route follower, do NOT consume that endpoint early: doing
+            # so leaves no target to drive toward and can trigger repeated
+            # PATH_INVALID replans while parked a few centimetres from A.
+            tolerance = self.route_point_tolerance
+            if self.route_index == len(self.route) - 1:
+                goal = self.current_goal()
+                if (goal is not None and
+                        hypot(target[0] - goal[0], target[1] - goal[1])
+                        <= self.route_point_tolerance):
+                    tolerance = min(tolerance, self.goal_tolerance)
+            if hypot(target[0] - current_pose[0], target[1] - current_pose[1]) > tolerance:
                 break
             self.route_index += 1
             progressed = True

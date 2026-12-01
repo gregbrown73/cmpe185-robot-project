@@ -148,7 +148,6 @@ class ActiveExplorationPlanner:
         posterior weight does not make a plausible location disappear from
         the obstacle safety check: all probabilities >= 2% are retained.
         """
-        safety_poses = [pose for probability, pose in hypotheses if probability > 0.0]
         valid = [
             (float(probability), pose)
             for probability, pose in hypotheses
@@ -181,6 +180,12 @@ class ActiveExplorationPlanner:
                 ]
         if len(valid) < 2:
             return None
+        # Safety must cover every PLAUSIBLE retained mode, but not every
+        # numerically non-zero alias. Requiring a path to be wall-clear for a
+        # 1e-6 posterior ghost can make every translation illegal and strand
+        # recovery in repeated in-place turns. The live LiDAR check below still
+        # has final authority to stop the physical robot.
+        safety_poses = [pose for _, pose in valid]
         total = sum(probability for probability, _ in valid)
         probabilities = [probability / total for probability, _ in valid]
         poses = [pose for _, pose in valid]

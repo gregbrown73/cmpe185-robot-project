@@ -113,6 +113,95 @@ class TwoGoalSmokeTest(unittest.TestCase):
         self.assertTrue(obj.process_automated_scenario())
         obj.end_automated_run.assert_called_once_with('localization_exhausted')
 
+
+    def test_active_localization_does_not_trigger_navigation_stall(self):
+        cls = fixture_class()
+        obj = object.__new__(cls)
+        obj.auto_scenario = 'kidnap'
+        obj.supervisor = Mock()
+        obj.supervisor.getTime.return_value = 130.0
+        obj.goals_reached = 0
+        obj.required_goals = [1, 2, 3, 4]
+        obj.latest_telemetry = dict(controller_state='localization_active_turn')
+        obj.auto_goal_target = 2
+        obj.auto_duration_s = 240.0
+        obj.auto_stall_s = 95.0
+        obj.auto_stall_distance_m = 0.15
+        obj.auto_gt_complete_since = None
+        obj.auto_exhausted_since = None
+        obj.auto_exhausted_grace_s = 5.0
+        obj.auto_last_progress_position = (0, 0)
+        obj.auto_last_progress_time = 32.0
+        obj.auto_last_progress_goal = 0
+        obj.auto_previous_controller_state = 'localization_active_turn'
+        obj.auto_action_done = True
+        obj.auto_blocker_placement_done = False
+        obj.auto_blocker_release_done = False
+        obj.ground_truth_pose = Mock(return_value=(0, 0, 0))
+        obj.end_automated_run = Mock(return_value=True)
+        self.assertFalse(obj.process_automated_scenario())
+        obj.end_automated_run.assert_not_called()
+        self.assertEqual(obj.auto_last_progress_time, 130.0)
+
+    def test_recovery_exit_resets_stall_window_before_route_resume(self):
+        cls = fixture_class()
+        obj = object.__new__(cls)
+        obj.auto_scenario = 'kidnap'
+        obj.supervisor = Mock()
+        obj.supervisor.getTime.return_value = 129.6
+        obj.goals_reached = 0
+        obj.required_goals = [1, 2, 3, 4]
+        obj.latest_telemetry = dict(controller_state='waiting_for_blocked_route_retry')
+        obj.auto_goal_target = 2
+        obj.auto_duration_s = 240.0
+        obj.auto_stall_s = 95.0
+        obj.auto_stall_distance_m = 0.15
+        obj.auto_gt_complete_since = None
+        obj.auto_exhausted_since = None
+        obj.auto_exhausted_grace_s = 5.0
+        obj.auto_last_progress_position = (0, 0)
+        obj.auto_last_progress_time = 32.0
+        obj.auto_last_progress_goal = 0
+        obj.auto_previous_controller_state = 'localization_active_turn'
+        obj.auto_action_done = True
+        obj.auto_blocker_placement_done = False
+        obj.auto_blocker_release_done = False
+        obj.ground_truth_pose = Mock(return_value=(1.0, 1.0, 0))
+        obj.end_automated_run = Mock(return_value=True)
+        self.assertFalse(obj.process_automated_scenario())
+        obj.end_automated_run.assert_not_called()
+        self.assertEqual(obj.auto_last_progress_time, 129.6)
+        self.assertEqual(obj.auto_last_progress_position, (1.0, 1.0))
+
+    def test_stale_moving_controller_telemetry_triggers_dead_watchdog(self):
+        cls = fixture_class()
+        obj = object.__new__(cls)
+        obj.auto_scenario = 'uncertain_start'
+        obj.supervisor = Mock()
+        obj.supervisor.getTime.return_value = 50.5
+        obj.last_telemetry_receive_time = 48.0
+        obj.controller_telemetry_timeout_s = 2.0
+        obj.latest_telemetry = dict(left_wheel_speed=2.0, right_wheel_speed=2.0)
+        obj.goals_reached = 0
+        obj.required_goals = [1, 2, 3, 4]
+        obj.auto_goal_target = 2
+        obj.auto_duration_s = 480.0
+        obj.auto_stall_s = 210.0
+        obj.auto_stall_distance_m = 0.15
+        obj.auto_gt_complete_since = None
+        obj.auto_exhausted_since = None
+        obj.auto_exhausted_grace_s = 5.0
+        obj.auto_last_progress_position = (0, 0)
+        obj.auto_last_progress_time = 40.0
+        obj.auto_last_progress_goal = 0
+        obj.auto_blocker_placement_done = False
+        obj.auto_blocker_release_done = False
+        obj.auto_action_done = True
+        obj.ground_truth_pose = Mock(return_value=(0, 0, 0))
+        obj.end_automated_run = Mock(return_value=True)
+        self.assertTrue(obj.process_automated_scenario())
+        obj.end_automated_run.assert_called_once_with('controller_dead')
+
     def test_runner_recovers_stop_record_with_no_console_marker(self):
         # Reproduce Windows Webots: quit succeeds but the final stdout
         # [T10-STOP] message never gets forwarded to the host process.
