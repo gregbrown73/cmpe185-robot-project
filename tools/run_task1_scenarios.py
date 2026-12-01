@@ -63,6 +63,15 @@ def find_webots(explicit: str | None) -> Path | None:
         if found:
             candidates.append(Path(found))
 
+    # Standard Windows Webots installer location; do not require users to
+    # add Webots to PATH or type their Windows username into every command.
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Webots" / "msys64" /
+                          "mingw64" / "bin" / "webots.exe")
+    candidates.append(Path.home() / "AppData" / "Local" / "Programs" /
+                      "Webots" / "msys64" / "mingw64" / "bin" / "webots.exe")
+
     webots_home = os.environ.get("WEBOTS_HOME")
     if webots_home:
         home = Path(webots_home)
@@ -292,10 +301,9 @@ def run_webots_scenario(
     output_label: str | None = None,
     run_stamp: str = "",
 ) -> tuple[bool, str]:
-    results_dir = PROJECT_ROOT / "results"
-    runlogs_dir = PROJECT_ROOT / "runlogs"
-    before_results = {path.resolve() for path in results_dir.glob("run_*.csv")} if results_dir.exists() else set()
-    before_mcl = {path.resolve() for path in runlogs_dir.glob("mcl_*.csv")} if runlogs_dir.exists() else set()
+    runs_dir = PROJECT_ROOT / "results"
+    # All current Webots sessions write only under results/run_*/.
+    before_runs = {path.resolve() for path in runs_dir.glob("run_*/mcl.csv")}
 
     env = os.environ.copy()
     env["CMPE185_AUTO_SCENARIO"] = scenario
@@ -335,17 +343,28 @@ def run_webots_scenario(
             timeout=max(180.0, durations[scenario] + 90.0),
         )
 
-    if output_dir is not None:
-        console_path = output_dir / f"{label}_console.txt"
+    new_run = newest_new_file(runs_dir, "run_*/mcl.csv", before_runs)
+    if new_run is not None:
+        run_dir = new_run.parent
+        mcl_file = new_run
+        evaluation_candidates = sorted(run_dir.glob("evaluation*.csv"))
+        result_file = evaluation_candidates[-1] if evaluation_candidates else None
+        # Store automated scenario stdout alongside the related run data.
+        console_path = run_dir / "console.txt"
     else:
-        runlogs_dir.mkdir(parents=True, exist_ok=True)
+        # Do not silently create old results/ or runlogs/ directories.
+        mcl_file = None
+        result_file = None
+        run_dir = None
+        failure_logs = runs_dir / "scenario_launch_failures"
+        failure_logs.mkdir(parents=True, exist_ok=True)
         suffix = f"_{run_stamp}" if run_stamp else ""
-        console_path = runlogs_dir / f"task1_{label}{suffix}_console.txt"
+        console_path = failure_logs / f"task1_{label}{suffix}_console.txt"
     console_path.write_text(completed.stdout or "", encoding="utf-8")
-
-    result_file = newest_new_file(results_dir, "run_*.csv", before_results)
-    mcl_file = newest_new_file(runlogs_dir, "mcl_*.csv", before_mcl)
-
+    if output_dir is not None:
+        shutil.copy2(console_path, output_dir / f"{label}_console.txt")
+    if run_dir is not None:
+        print(f"[TASK1] session directory: {run_dir}")
     if result_file is not None:
         print(f"[TASK1] evaluation log: {result_file}")
         if output_dir is not None:
@@ -447,9 +466,9 @@ def write_summary(
     if output_dir is not None:
         path = output_dir / "task1_summary.csv"
     else:
-        results_dir = PROJECT_ROOT / "results"
-        results_dir.mkdir(parents=True, exist_ok=True)
-        path = results_dir / f"task1_summary_{stamp}.csv"
+        suite_dir = PROJECT_ROOT / "results" / f"task1_suite_{stamp}"
+        suite_dir.mkdir(parents=True, exist_ok=True)
+        path = suite_dir / "task1_summary.csv"
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["check", "pass", "notes"])
         writer.writeheader()
@@ -515,8 +534,8 @@ def main() -> int:
         "--bundle-results",
         action="store_true",
         help=(
-            "Also copy scenario logs into task1_results/<timestamp>. "
-            "By default outputs stay only in the normal results/ and runlogs/ folders."
+            "Also copy scenario logs into results/task1_bundles/<timestamp>. "
+            "Default Webots outputs are grouped in results/run_*/."
         ),
     )
     parser.add_argument(
@@ -533,7 +552,7 @@ def main() -> int:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = None
     if args.bundle_results:
-        output_dir = PROJECT_ROOT / "task1_results" / stamp
+        output_dir = PROJECT_ROOT / "results" / "task1_bundles" / stamp
         output_dir.mkdir(parents=True, exist_ok=True)
 
     summary: list[dict[str, str]] = []
@@ -607,7 +626,7 @@ def main() -> int:
                 record_result(summary, scenario, passed, note)
 
     summary_path = write_summary(output_dir, summary, stamp)
-    print("\n[TASK1] Normal outputs: results/ and runlogs/")
+    print("\n[TASK1] Webots outputs: results/run_*/ (legacy logs remain unchanged)")
     if output_dir is not None:
         print(f"[TASK1] Optional bundle: {output_dir}")
     print(f"[TASK1] Summary: {summary_path}")

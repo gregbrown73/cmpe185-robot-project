@@ -25,6 +25,7 @@ sys.path.insert(0, str(CONTROLLER_DIR))
 
 from navigation import SafetyLayer, WaypointFollower, unicycle_to_wheels  # noqa: E402
 from odometry import DifferentialDriveOdometry, Pose2D, wrap_angle  # noqa: E402
+from generate_map import cargo_rectangles, CARGO_CONFIG  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,14 @@ STATIC_RECTANGLES = [
     Rectangle("corridor upper east", 2.60, 4.00, 0.55, 0.65),
     Rectangle("south divider", -0.05, 0.05, -3.00, -0.60),
     Rectangle("north divider", -0.05, 0.05, 0.60, 3.00),
+    # Fixed cargo obstacles are appended below from the same source used by the map.
 ]
+
+CARGO_SPECS = json.loads(CARGO_CONFIG.read_text(encoding="utf-8"))["obstacles"]
+STATIC_RECTANGLES.extend(
+    Rectangle(spec["name"], *footprint)
+    for spec, footprint in zip(CARGO_SPECS, cargo_rectangles())
+)
 
 
 def blocker_rectangle(position: tuple[float, float] = (0.0, 0.0)) -> Rectangle:
@@ -202,6 +210,7 @@ def run_simulation(
         controller_config["escape_forward_speed_m_s"],
         controller_config["escape_forward_steps"],
         controller_config["maximum_recoveries_per_waypoint"],
+        student_avoidance=False,  # Baseline must retain the starter safety policy.
     )
 
     initial_pose = tuple(config["coordinate_frame"]["initial_pose"])

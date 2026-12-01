@@ -1,0 +1,27 @@
+{
+  "description": "Two small stationary LiDAR-visible wooden crates; 0.05 m occupancy map approximates their actual 0.30 x 0.22 m footprints with limited overhang. Movable red blocker is excluded.",
+  "obstacles": [
+    {
+      "def_name": "STATIC_WOODEN_CRATE",
+      "model": "WoodenBox",
+      "name": "northwest upper-wall wooden cargo crate",
+      "center_x": -1.65,
+      "center_y": 2.375,
+      "size_x": 0.3,
+      "size_y": 0.22,
+      "height": 0.3,
+      "yaw_rad": 0.0
+    },
+    {
+      "def_name": "STATIC_EAST_WOODEN_CRATE",
+      "model": "WoodenBox",
+      "name": "east corridor wooden cargo crate",
+      "center_x": 3.225,
+      "center_y": 0.25,
+      "size_x": 0.3,
+      "size_y": 0.22,
+      "height": 0.3,
+      "yaw_rad": 1.5707963267948966
+    }
+  ]
+}

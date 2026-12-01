@@ -2,15 +2,21 @@
 __pycache__/
 *.py[cod]
 
-# Generated Webots run logs, summaries, and plots
+# Webots run outputs (one session directory, never committed)
 results/*
 !results/README.md
-!results/baseline_original_0574/
-!results/baseline_original_0574/**
-!results/baseline_calibrated_05691/
-!results/baseline_calibrated_05691/**
-runlogs/
-task1_results/
+!results/archive/
+!results/archive/results/
+!results/archive/results/README.md
+!results/archive/results/baseline_original_0574/
+!results/archive/results/baseline_original_0574/**
+!results/archive/results/baseline_calibrated_05691/
+!results/archive/results/baseline_calibrated_05691/**
+!results/archive/runlogs/
+!results/archive/runlogs/baseline_original_0574/
+!results/archive/runlogs/baseline_original_0574/**
+!results/archive/runlogs/baseline_calibrated_05691/
+!results/archive/runlogs/baseline_calibrated_05691/**
 
 # macOS metadata
 .DS_Store

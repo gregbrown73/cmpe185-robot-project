@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Task 3 analysis tool.
-# Run with: python tools/analyze_run.py results/student_run_YYYYMMDD_HHMMSS.csv
+# Run with: python tools/analyze_run.py results/run_.../student.csv
 """Summarize one evaluation CSV and optionally create diagnostic plots."""
 
 from __future__ import annotations
@@ -16,13 +16,17 @@ def choose_log(project_root: Path, requested: str | None) -> Path:
     if requested:
         return Path(requested).expanduser().resolve()
     # Search both Supervisor baseline logs and controller-side student logs.
-    candidates = sorted(
-        list((project_root / "results").glob("run_*.csv"))
-        + list((project_root / "results").glob("student_run_*.csv"))
+    candidates = (
+        list((project_root / "results").glob("run_*/evaluation*.csv"))
+        + list((project_root / "results").glob("run_*/student.csv"))
+        + list((project_root / "results" / "archive" / "results").glob("run_*.csv"))
+        + list((project_root / "results" / "archive" / "results").glob("student_run_*.csv"))
     )
     if not candidates:
-        raise FileNotFoundError("No run_*.csv file exists under results/")
-    return candidates[-1]
+        raise FileNotFoundError("No evaluation/student CSV found under results/")
+    # Prefer the most recently modified run, with the Supervisor log over the
+    # student log when both share a timestamp.
+    return max(candidates, key=lambda f: (f.parent.stat().st_mtime, int(f.name.startswith(("evaluation", "run_"))), f.stat().st_mtime))
 
 
 def read_rows(path: Path) -> list[dict]:
@@ -285,6 +289,41 @@ def summarize(rows: list[dict], path: Path) -> dict:
     }
 
 
+
+def summarize_with_session_diagnostics(rows: list[dict], path: Path) -> dict:
+    """Combine Supervisor truth with same-session student events without sharing
+    ground truth with the controller. The CSV files themselves stay separate.
+
+    For multiple Supervisor segments (`evaluation_02.csv` etc.), do not attach
+    full-session student events to one segment because the time windows differ.
+    """
+    report = summarize(rows, path)
+    if path.name != "evaluation.csv":
+        return report
+    student_file = path.parent / "student.csv"
+    if not student_file.exists():
+        return report
+    student_rows = read_rows(student_file)
+    if not student_rows:
+        return report
+    student = summarize(student_rows, student_file)
+    for key in (
+        "goal_completion_order", "mission_completion_time_s",
+        "kidnapped_recovery_times_s", "kidnapped_recovery_time_s",
+        "event_counts", "event_log", "replan_reason_counts",
+        "replan_count", "route_version", "replan_reason",
+        "scenario_name", "trial_number", "random_seed",
+        "configuration_snapshot", "final_active_goal",
+        "final_avoidance_state", "final_mcl_state", "final_mcl_confidence",
+        "final_mcl_ess", "final_particle_position_spread_m",
+        "final_particle_heading_spread_rad", "maximum_route_count",
+        "maximum_temporary_obstacle_count",
+    ):
+        report[key] = student[key]
+    report["matched_student_log"] = str(student_file)
+    return report
+
+
 def make_plots(rows: list[dict], output_path: Path, project_root: Path) -> bool:
     try:
         import matplotlib.pyplot as plt
@@ -376,7 +415,7 @@ def main() -> None:
     rows = read_rows(log_path)
     if not rows:
         raise ValueError(f"No data rows in {log_path}")
-    summary = summarize(rows, log_path)
+    summary = summarize_with_session_diagnostics(rows, log_path)
     summary_path = log_path.with_name(f"{log_path.stem}_summary.json")
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import json
-from datetime import datetime
 from pathlib import Path
 
 
@@ -31,6 +30,9 @@ COMMON_FIELDS = [
 EVENT_NAMES = {
     "GOAL_REACHED",
     "REPLAN_REQUEST",
+    "ROUTE_INVALIDATED",
+    "CAUTIOUS_NAVIGATION_STARTED",
+    "CAUTIOUS_NAVIGATION_STOPPED",
     "LOCALIZATION_LOST",
     "LOCALIZATION_RECOVERED",
     "NO_PATH",
@@ -45,6 +47,7 @@ FIELDNAMES = COMMON_FIELDS + [
     "estimated_heading_rad",
     "estimated_path_length_m",
     # Mission and reproducibility fields support the Task 3 report.
+    "navigation_mode",
     "mission_complete",
     "goals_reached",
     "home_error_m",
@@ -73,10 +76,8 @@ class StudentRunLogger:
     ) -> None:
         # Choose a timestamped results file when the controller did not supply one.
         if output_path is None:
-            results_dir = Path(__file__).resolve().parents[2] / "results"
-            results_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_path = results_dir / f"student_run_{stamp}.csv"
+            from run_storage import create_run_directory
+            output_path = create_run_directory(Path(__file__).resolve().parents[2]) / "student.csv"
         # Create the output directory and initialize the CSV header.
         output_path.parent.mkdir(parents=True, exist_ok=True)
         self.output_path = output_path

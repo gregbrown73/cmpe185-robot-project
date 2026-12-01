@@ -16,6 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 STARTER_DIR = PROJECT_ROOT / "controllers" / "project_starter"
 sys.path.insert(0, str(STARTER_DIR))
 
+from run_storage import directory_from_run_id  # noqa: E402
 from coordinate_frames import (  # noqa: E402
     is_non_floor_contact,
     project_pose_from_webots,
@@ -95,19 +96,24 @@ class EvaluationSupervisor:
         self.completed_message_printed = False
         self.log_handle = None
         self.log_writer = None
-        self.start_new_log()
+        self.run_directory = None
+        self.log_sequence = 0
         self.print_controls()
 
     def print_controls(self) -> None:
         print("Evaluation controls: 1/2/3 move blocker, K kidnaps robot, N starts new log, H prints help")
 
     def start_new_log(self) -> None:
+        """Rotate evaluation CSV within the controller's run directory (N key)."""
+        if self.run_directory is None:
+            # Before the first telemetry packet we do not yet know the run ID.
+            print("Evaluation log pending controller telemetry")
+            return
         if self.log_handle is not None:
             self.log_handle.close()
-        results_dir = PROJECT_ROOT / "results"
-        results_dir.mkdir(exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = results_dir / f"run_{stamp}.csv"
+        self.log_sequence += 1
+        suffix = "" if self.log_sequence == 1 else f"_{self.log_sequence:02d}"
+        path = self.run_directory / f"evaluation{suffix}.csv"
         self.log_handle = path.open("w", newline="", encoding="utf-8")
         self.log_writer = csv.DictWriter(self.log_handle, fieldnames=self.FIELDNAMES)
         self.log_writer.writeheader()
@@ -120,6 +126,20 @@ class EvaluationSupervisor:
         self.goals_reached = 0
         self.completed_message_printed = False
         print(f"Evaluation log: {path}")
+
+    def bind_run_from_telemetry(self) -> None:
+        """Join the student's output directory via a validated telemetry ID."""
+        run_id = self.latest_telemetry.get("run_id")
+        directory = directory_from_run_id(PROJECT_ROOT, run_id)
+        if directory is not None and directory != self.run_directory:
+            directory.mkdir(parents=True, exist_ok=True)
+            if self.log_handle is not None:
+                self.log_handle.close()
+            self.log_handle = None
+            self.log_writer = None
+            self.run_directory = directory
+            self.log_sequence = 0
+            self.start_new_log()
 
     def read_telemetry(self) -> None:
         while self.receiver.getQueueLength() > 0:
@@ -135,6 +155,7 @@ class EvaluationSupervisor:
             except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as error:
                 print(f"Ignored malformed telemetry: {error}")
             self.receiver.nextPacket()
+        self.bind_run_from_telemetry()
 
     def ground_truth_pose(self) -> tuple[float, float, float]:
         return project_pose_from_webots(
@@ -258,7 +279,7 @@ class EvaluationSupervisor:
                 gt_pose = self.ground_truth_pose()
                 contact_now = self.detect_non_floor_contact()
                 self.update_metrics(gt_pose, contact_now)
-                if self.step_count % self.config["evaluation"]["log_every_steps"] == 0:
+                if self.log_writer is not None and self.step_count % self.config["evaluation"]["log_every_steps"] == 0:
                     self.write_log_row(gt_pose, contact_now)
                 if self.goals_reached == len(self.required_goals) and not self.completed_message_printed:
                     print(

@@ -73,8 +73,8 @@ a Webots run will show small nonzero drift and students should analyze it.
 Stop the simulation after completion and run:
 
 ```bash
-python3 tools/check_run_health.py results/run_YYYYMMDD_HHMMSS.csv --require-complete
-python3 tools/analyze_run.py results/run_YYYYMMDD_HHMMSS.csv
+python3 tools/check_run_health.py results/run_.../evaluation.csv --require-complete
+python3 tools/analyze_run.py results/run_.../evaluation.csv
 ```
 
 The health checker must report `PASS`. The full gate requires:
