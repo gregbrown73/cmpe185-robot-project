@@ -293,7 +293,9 @@ def run_one(webots, case, suite_folder, *, rendering=False, wallclock_limit_s=No
         'CMPE185_RANDOM_SEED': str(case['seed']),
         'CMPE185_TRIAL_NUMBER': str(case['trial']),
         'CMPE185_MAPPING_MODE': 'slam' if case['method'] == 'slam' else 'off',
-        'CMPE185_MAPPING_WINDOW': '0',
+        # Rendered runs are interactive: allow SLAM's separate Tk popup.
+        # Keep it disabled for headless runs so batch experiments stay isolated.
+        'CMPE185_MAPPING_WINDOW': '1' if rendering else '0',
         'CMPE185_MCL_INITIALIZATION_MODE': (
             'global_free_space' if case['scenario'] == 'uncertain_start' else 'nominal'),
         'CMPE185_AUTO_KIDNAP_TIME_S': str(case['kidnap_time_s']),

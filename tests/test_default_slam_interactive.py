@@ -1,4 +1,4 @@
-"""Default double-click Webots world uses SLAM, without changing T10 isolation."""
+"""Default and rendered Webots runs can show the SLAM popup."""
 from __future__ import annotations
 
 import json
@@ -31,10 +31,10 @@ class DefaultInteractiveSLAMTests(unittest.TestCase):
         self.assertEqual(env['CMPE185_MAPPING_MODE'], 'slam')
         self.assertEqual(env['CMPE185_MAPPING_WINDOW'], '1')
 
-    def test_t10_runner_retains_explicit_mode_and_popup_isolation(self):
+    def test_t10_runner_enables_popup_only_for_rendered_runs(self):
         runner = (ROOT / 'tools' / 'run_task10_matrix.py').read_text()
         self.assertIn("'CMPE185_MAPPING_MODE': 'slam' if case['method'] == 'slam' else 'off'", runner)
-        self.assertIn("'CMPE185_MAPPING_WINDOW': '0'", runner)
+        self.assertIn("'CMPE185_MAPPING_WINDOW': '1' if rendering else '0'", runner)
 
 
 if __name__ == '__main__':
